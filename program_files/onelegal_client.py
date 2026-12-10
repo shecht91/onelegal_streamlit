@@ -9,10 +9,6 @@ The flow, mirroring the other integrations:
   3. ``find_case`` searches the case number and keeps the ``MatterId`` / ``MatterCaseId``;
      ``start_filing_order`` opens the first filing page with them.
   4. ``FilingWorkflow`` runs an ordered list of ``WorkflowStep`` objects, each of which fetches or submits one page.
-     Only steps 1-2 exist so far; add a ``FormStep`` subclass for each later page (see ``FormStep``).
-
-Nothing here is stored on disk except optional page snapshots (``snapshot_dir``), which are there so the next
-pages' forms can be inspected while those steps are being written.
 
 Things that were NOT verified against the live site (no account was available when this was written), and are
 kept in named constants or small methods so they are easy to correct:
@@ -30,8 +26,7 @@ import sys
 import time
 from email.utils import formatdate
 from dataclasses import dataclass, field
-from datetime import datetime
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -344,13 +339,6 @@ class FilingPage:
         """Names of every input, select and textarea, including unchecked and disabled ones (for diagnostics)."""
         return sorted({e.get("name") for e in self.soup().find_all(["input", "select", "textarea"]) if e.get("name")})
 
-    def select_options(self, name):
-        """``[(value, text), ...]`` of the ``<select>`` called ``name`` (empty if it is not a select)."""
-        select = self.soup().find("select", attrs={"name": name})
-        if select is None:
-            return []
-        return [(o.get("value", o.get_text(strip=True)), o.get_text(" ", strip=True)) for o in select.find_all("option")]
-
     def form(self, selector=0):
         """A form by position (int) or by its id (str)."""
         forms = self.forms()
@@ -626,9 +614,8 @@ def _pick(record, name):
 class OneLegalClient:
     """A ``requests`` session signed in to OneLegal. Create it from the browser login's result."""
 
-    def __init__(self, session=None, snapshot_dir=None, logger=None):
+    def __init__(self, session=None, logger=None):
         self.session = session or requests.Session()
-        self.snapshot_dir = snapshot_dir
         self.logger = logger
         self.current_case = None  # the CaseMatch from the last successful find_case
         self.start_route = ""     # how the last filing was opened (see start_filing_order)
@@ -637,7 +624,6 @@ class OneLegalClient:
         self.party_to_case = True
         self.lookup_answer = ""   # what the case lookup said when it did not open a filing
         self.efile = None         # the EfileStatus from the last check_efile_ca
-        self._snapshot_count = 0
 
     @classmethod
     def from_browser_session(cls, browser_session, **kwargs):
@@ -673,48 +659,9 @@ class OneLegalClient:
         if self._went_to_login(response):
             raise OneLegalAuthError("OneLegal asked for a login. Log in to OneLegal again, then retry.")
         page = FilingPage(str(response.url), response.status_code, response.text, label)
-        self.snapshot(page)
         return page
 
-    def snapshot(self, page):
-        """Save the page's HTML under ``snapshot_dir`` (when set) so its forms can be studied. Never raises."""
-        if not self.snapshot_dir:
-            return None
-        try:
-            os.makedirs(self.snapshot_dir, exist_ok=True)
-            self._snapshot_count += 1
-            label = re.sub(r"[^A-Za-z0-9_-]+", "_", page.label or urlparse(page.url).path.strip("/") or "page")
-            path = os.path.join(self.snapshot_dir, f"{datetime.now():%Y%m%d_%H%M%S}_{self._snapshot_count:02d}_{label}.html")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(f"<!-- {page.url} (HTTP {page.status}) -->\n{page.html}")
-            return path
-        except Exception:
-            return None
-
-    def snapshot_text(self, label, text, extension="txt"):
-        """Save a raw response (for example JSON) under ``snapshot_dir`` when set. Never raises."""
-        if not self.snapshot_dir:
-            return None
-        try:
-            os.makedirs(self.snapshot_dir, exist_ok=True)
-            self._snapshot_count += 1
-            path = os.path.join(self.snapshot_dir, f"{datetime.now():%Y%m%d_%H%M%S}_{self._snapshot_count:02d}_"
-                                                   f"{re.sub(r'[^A-Za-z0-9_-]+', '_', label)}.{extension}")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(text or "")
-            return path
-        except Exception:
-            return None
-
     # -- eFile CA ----------------------------------------------------------
-
-    def is_signed_in(self):
-        """True when the platform home page loads without bouncing to the login page."""
-        try:
-            response = self._get(PLATFORM_URL)
-        except requests.RequestException:
-            return False
-        return not self._went_to_login(response) and response.status_code < 400
 
     @staticmethod
     def efile_ca_status_text(page):
@@ -798,8 +745,7 @@ class OneLegalClient:
         matches = self.search_cases(case_number)
         if not matches:
             raise CaseNotFoundError(
-                f"OneLegal has no case matching {case_number}. Check the number; the case must already be in your "
-                "OneLegal account's matters.")
+                f"OneLegal has no case matching {case_number}. Check the number")
         wanted = normalize_case_number(case_number)
         exact = [m for m in matches if normalize_case_number(m.case_number) == wanted]
         if len(exact) == 1:
@@ -832,7 +778,6 @@ class OneLegalClient:
         """POST to one of the ``/CourtInfo/<name>`` calls the "Search by court location" page makes; its answer as JSON."""
         response = self._post(COURT_INFO_URL + name, data=data or {},
                               headers={"X-Requested-With": "XMLHttpRequest", "Referer": START_FILING_URL})
-        self.snapshot_text(f"CourtInfo_{name}", f"{response.status_code} {response.text}", "txt")
         try:
             return response.json()
         except ValueError:
@@ -909,7 +854,6 @@ class OneLegalClient:
         ajax = {"Accept": "application/json, text/javascript, */*; q=0.01", "X-Requested-With": "XMLHttpRequest",
                 "Referer": CASE_COURT_SEARCH_URL}
         listed = self._get(CASE_LIST_URL, params={"isCaseNumber": "True", "caseNumber": case_number}, headers=ajax)
-        self.snapshot_text("GetCaseList", f"{listed.status_code} {listed.text}")
         try:
             answer = listed.json()
         except ValueError:
@@ -929,7 +873,6 @@ class OneLegalClient:
                                   f"{len(self._records(answer.get('CourtCases')))} results)")
             return None
         info = self._get(CASE_LOOKUP_URL, params={"caseTrackingId": tracking_id}, headers=ajax)
-        self.snapshot_text("GetCase", f"{info.status_code} {info.text}")
         try:
             details = info.json()
         except ValueError:
@@ -943,7 +886,7 @@ class OneLegalClient:
             if not self.party_to_case:
                 self.lookup_answer = ("OneLegal asks 'Are you a party or Attorney on this case?' (under penalty of "
                                       "perjury) before it opens an unlawful detainer. Tick the box saying you are, then "
-                                      "press Find Case again.")
+                                      "press File docs again.")
                 return None
             is_party = "Yes"
         response = self._post(CASE_COURT_SEARCH_URL, data={"StatusCode": status_code, "EfmCaseTrackingId": tracking_id,
@@ -1012,7 +955,7 @@ class OneLegalClient:
                 "showed its blank 'Start a File & Serve Order' page with 'We encountered an unknown error'. The case "
                 f"lookup (JtiOrderCaseSearch/GetCase) was tried as well and did not open one either (it answered: "
                 f"{self.lookup_answer or 'nothing'}). Cancel any order still open for this case (see Drafts), then press "
-                "Find Case again.")
+                "File docs again.")
         return page
 
     def start_eservice_order(self, matter_id, matter_case_id):
@@ -1032,7 +975,7 @@ class OneLegalClient:
         searching by name or "the only attorney" never picks it."""
         response = self._get(FILING_ATTORNEYS_URL, headers={"Accept": "application/json, text/javascript, */*; q=0.01",
                                                             "X-Requested-With": "XMLHttpRequest"})
-        data = self._records(self._read_json(response, "attorney list", "GetAttorneys"))
+        data = self._records(self._read_json(response, "attorney list"))
         attorneys = []
         for record in data if isinstance(data, list) else []:
             if not isinstance(record, dict):
@@ -1048,12 +991,11 @@ class OneLegalClient:
 
     # -- documents page ----------------------------------------------------
 
-    def _read_json(self, response, what, label):
-        """The JSON body of a response, with the raw text saved as a snapshot; login bounces and HTML answers
+    def _read_json(self, response, what):
+        """The JSON body of a response; login bounces and HTML answers
         become ``OneLegalAuthError``."""
         if self._went_to_login(response):
             raise OneLegalAuthError("OneLegal asked for a login. Log in to OneLegal again, then retry.")
-        self.snapshot_text(label, response.text, "json")
         try:
             data = response.json()
         except ValueError:
@@ -1073,7 +1015,7 @@ class OneLegalClient:
                              headers={"Accept": "application/json, text/javascript, */*; q=0.01",
                                       "X-Requested-With": "XMLHttpRequest"})
         types = []
-        for record in self._records(self._read_json(response, "document types", "GetDocumentTypes")):
+        for record in self._records(self._read_json(response, "document types")):
             value, text = _pick(record, "Value"), _pick(record, "Text")
             if value in (None, "") or not text:
                 continue  # the "Select type..." placeholder has no value
@@ -1095,7 +1037,7 @@ class OneLegalClient:
         data = {"sort": "", "group": "", "filter": "", "complaintDocketId": str(complaint_id),
                 "metaDataFilter": metadata_filter, "identificationId": identification_id}
         response = self._post(PARTICIPANTS_URL, data=data, headers={"X-Requested-With": "XMLHttpRequest"})
-        records = self._records(self._read_json(response, "participants", "GetParticipants"))
+        records = self._records(self._read_json(response, "participants"))
         participants = []
         for record in records:
             if _pick(record, "IsAttorney") is True:
@@ -1119,7 +1061,7 @@ class OneLegalClient:
             raise OneLegalError("Give a first name, last name or bar number to search the attorney directory.")
         response = self._post(ATTORNEY_LOOKUP_URL, data={"firstName": first_name, "lastName": last_name, "barNumber": bar_number},
                               headers={"X-Requested-With": "XMLHttpRequest"})
-        answer = self._read_json(response, "attorney search", "AttorneyLookup")
+        answer = self._read_json(response, "attorney search")
         if not isinstance(answer, dict):
             raise OneLegalError("OneLegal answered the attorney search in an unexpected format.")
         # No matches is a normal answer (OneLegal words it in ResultsMessage: "no matches ... use ADD ATTORNEY")
@@ -1131,7 +1073,7 @@ class OneLegalClient:
         party = {**participant.raw, "IsSelected": True}
         response = self._post(PARTY_SELECT_SINGLE_URL if single else PARTY_SELECT_URL,
                               data=jquery_form_data(party, "party"), headers={"X-Requested-With": "XMLHttpRequest"})
-        answer = self._read_json(response, "party selection", "PartySelect")
+        answer = self._read_json(response, "party selection")
         if isinstance(answer, list) and answer:
             return ",".join(str(a) for a in answer)
         return str(_pick(participant.raw, "EfmPartyId") or participant.id)
@@ -1140,11 +1082,10 @@ class OneLegalClient:
         """What OneLegal asks for once a document type is chosen: ``DocumentDetails`` with the extra fields."""
         response = self._post(DOCUMENT_DETAILS_URL, data={"documentType": document_type, "complaintId": str(complaint_id)},
                               headers={"X-Requested-With": "XMLHttpRequest"})
-        data = self._read_json(response, "document details", "GetDocumentDetails")
+        data = self._read_json(response, "document details")
         if not isinstance(data, dict):
             raise OneLegalError("OneLegal answered the document details request in an unexpected format.")
         view = FilingPage(DOCUMENT_DETAILS_URL, response.status_code, str(_pick(data, "view") or ""), "DocumentDetailsView")
-        self.snapshot(view)
         return DocumentDetails(bool(_pick(data, "showDescription")), bool(_pick(data, "isDescriptionReq")), view, data)
 
     def upload_document(self, path, document_id, fields, storage_put=None):
@@ -1195,7 +1136,7 @@ class OneLegalClient:
         headers = {"Accept": "application/json, text/javascript, */*; q=0.01", "X-Requested-With": "XMLHttpRequest",
                    "Referer": FILER_INFO_URL}
         response = self._get(FEES_TYPES_URL, headers=headers)
-        records = self._records(self._read_json(response, "exemption reasons", "GetFeesTypes"))
+        records = self._records(self._read_json(response, "exemption reasons"))
         return [(str(_pick(r, "Text") or ""), str(_pick(r, "Value") if _pick(r, "Value") is not None else ""))
                 for r in records if _pick(r, "Value") not in (None, "")]
 
@@ -1203,7 +1144,7 @@ class OneLegalClient:
         """Whether OneLegal wants an application attached for this exemption reason (``GetFeesTypeDetails``: ``Value`` "true")."""
         response = self._post(FEES_TYPE_DETAILS_URL, data={"feesType": value},
                               headers={"X-Requested-With": "XMLHttpRequest", "Referer": FILER_INFO_URL})
-        answer = self._read_json(response, "exemption reason details", "GetFeesTypeDetails")
+        answer = self._read_json(response, "exemption reason details")
         return isinstance(answer, dict) and str(_pick(answer, "Value")).lower() == "true"
 
     def request_fee_waiver(self, edit_page, path, reason_words=("fee waiver",)):
@@ -1229,7 +1170,6 @@ class OneLegalClient:
             sent = {f"model[{k}]": v for k, v in values.items()}
             saved = self._post(PARTY_EDIT_FILE_URL, data=sent,
                                headers={"X-Requested-With": "XMLHttpRequest", "Referer": FILER_INFO_URL})
-            self._record_exchange("FeeWaiver_SaveFile", sent, saved)
             answer = (saved.text or "").strip()
             if saved.status_code >= 400 or answer:
                 message = " ".join(BeautifulSoup(answer, "html.parser").get_text(" ", strip=True).split()) or f"HTTP {saved.status_code}"
@@ -1237,17 +1177,11 @@ class OneLegalClient:
             values.update({"FileSaved": "true", "FileSize": str(os.path.getsize(path))})
         response = self._post(PARTY_EDIT_SAVE_URL, data=values, headers={"X-Requested-With": "XMLHttpRequest",
                                                                          "Referer": FILER_INFO_URL})
-        self._record_exchange("FeeWaiver_PartySave", values, response)
         if self._went_to_login(response):
             raise OneLegalAuthError("OneLegal asked for a login. Log in to OneLegal again, then retry.")
         if response.status_code >= 400:
             raise OneLegalError(f"OneLegal did not save the party (HTTP {response.status_code}).")
         return text
-
-    def _record_exchange(self, label, sent, response):
-        """Keep what was posted and what OneLegal answered (when page copies are on), to check a save afterwards."""
-        answer = f"HTTP {response.status_code}\n{(response.text or '')[:3000]}"
-        self.snapshot_text(label, "SENT\n" + json.dumps(sent, indent=1) + "\nANSWER " + answer)
 
     def get_page(self, url, label=""):
         return self._page(self._get(url), label)
@@ -1273,7 +1207,7 @@ class OneLegalClient:
                 "HideDelete": "false"}
         response = self._post(ESERVICE_ADD_URL, data=data,
                               headers={"X-Requested-With": "XMLHttpRequest", "Referer": ESERVICE_URL})
-        answer = self._read_json(response, "new eService recipient", "ServiceRecipient_Create")
+        answer = self._read_json(response, "new eService recipient")
         if isinstance(answer, dict) and _pick(answer, "Errors"):
             raise OneLegalError(f"OneLegal did not add the recipient: {_pick(answer, 'Errors')}")
         added = next((r for r in self._records(answer) if _pick(r, "RecipientId")), None)
@@ -1366,9 +1300,7 @@ class FormStep(WorkflowStep):
         which is how hidden fields and anti-forgery tokens get carried along;
       * ``submit``: the name of the submit button to "press" (its value is sent, as a browser would), or None;
       * ``advances``: True when OneLegal should answer with a different page. If it answers with the same page, the
-        form was rejected and the step fails with OneLegal's own message (a few pages repost to themselves: False).
-
-    Study the saved snapshots (``OneLegalClient.snapshot_dir``) to find the real form ids and field names."""
+        form was rejected and the step fails with OneLegal's own message (a few pages repost to themselves: False)."""
     form = 0
     submit = None
     advances = True
@@ -1560,13 +1492,6 @@ def self_represented_contact_values(names, contact):
     out = {prefix + suffix: contact.get(key, "") for key, suffix, _, _ in SELF_REP_CONTACT_FIELDS}
     out[prefix + "State"] = out[prefix + "State"].upper()
     return out
-
-
-def document_label_on_page(page):
-    """The ``documentLabel`` the page's add-document form asks OneLegal for types with ("Lead Document" for the first
-    document; whatever OneLegal calls the others once a lead document exists), or "" when the page has no such form."""
-    match = re.search(r"GetDocumentTypes\?documentLabel=([^\"'&\<>\s]+)", page.html or "")
-    return unquote(match.group(1)) if match else ""
 
 
 def split_attorney_name_parts(name):
@@ -2038,6 +1963,15 @@ def review_summary(page):
     return " ".join(form.get_text(" ", strip=True).split())
 
 
+def review_total(html):
+    """The "ESTIMATED ORDER TOTAL" on a Review page as a number, or None when it shows none."""
+    text = BeautifulSoup(html or "", "html.parser").get_text(" ", strip=True)
+    match = re.search(r"ESTIMATED\s+ORDER\s+TOTAL\s*(-?)\s*\$\s*([\d,]+(?:\.\d+)?)", text, re.I)
+    if not match:
+        return None
+    return float(match.group(1) + match.group(2).replace(",", ""))
+
+
 def review_problem(page):
     """Why this Review page cannot be submitted from here ("" when it can)."""
     soup = BeautifulSoup(page.html or "", "html.parser")
@@ -2094,10 +2028,6 @@ class FilingWorkflow:
     @staticmethod
     def default_steps():
         return [FindCaseStep(), StartFilingOrderStep()]
-
-    @staticmethod
-    def through_order_info():
-        return FilingWorkflow.default_steps() + [OrderInfoStep()]
 
     def run(self, ctx, stop_after=None, on_step=None):
         for step in self.steps:

@@ -3,10 +3,11 @@
 Start it with "Start Self-Rep Answer Web.bat" in the project folder. It only listens on this computer: signing in
 opens a browser window on the machine running it, and filers' details should not travel over the network.
 
-The filing itself is ``self_rep_filing`` / ``onelegal_client``, the same code the desktop page uses. Streamlit reruns
+The filing itself is ``onelegal_filing`` / ``onelegal_client``, the same code the desktop page uses. Streamlit reruns
 this whole script on every click, so where the filing has got to is kept in ``st.session_state.stage``:
 
-    court filing:  start -> finding -> [filer pop-up] -> filing -> [review pop-up] -> submitting
+    court filing:  start -> finding -> [filer pop-up] -> filing -> ([no fee waiver pop-up]) -> finishing
+                   -> [review pop-up] -> submitting
     e-service:     preparing_eservice -> [recipients pop-up] -> sending_eservice -> [review pop-up] -> submitting_eservice
 
 Once the court filing is sent, anything that stops the e-service leads to ``eservice_failed``, where it can be tried
@@ -22,11 +23,12 @@ from onelegal_client import (
     ADD_EFM_URL, FilingContext, FilingWorkflow, OneLegalAuthError, OneLegalClient, OneLegalError, OrderInfoStep,
     SELF_REP_CONTACT_FIELDS, SELF_REPRESENTED, SubmitOrderStep, login_with_browser, review_summary,
 )
-from self_rep_filing import (
-    CANCELLED, COURT_WARNING, ESERVICE_CANCELLED, ESERVICE_WARNING, FILE_FIELDS, POS_TYPES, add_recipient,
-    already_filed, eservice_summary, file_documents, filing_summary, load_parties, prepare_eservice, proof_of_service_type,
-    send_eservice_choices,
+from onelegal_filing import (
+    CANCELLED, COURT_WARNING, ESERVICE_CANCELLED, ESERVICE_WARNING, add_recipient, balance_warning, eservice_summary,
+    filing_summary, finish_filing, load_parties, ocr_warning, parties_without_waiver, prepare_eservice,
+    send_eservice_choices, upload_documents,
 )
+from self_rep_filing import FILE_FIELDS, POS_TYPES, already_filed, order_files, proof_of_service_type
 
 FILE_TYPES = ["pdf", "doc", "docx"]
 
@@ -112,6 +114,21 @@ def sign_in(email, password):
                                                "then log in here again.")
 
 
+def save_upload(folder, key, upload):
+    """Write an uploaded file into the filing's folder and return its path."""
+    os.makedirs(os.path.join(folder, key), exist_ok=True)  # one folder each: two uploads may share a file name
+    path = os.path.join(folder, key, os.path.basename(upload.name))
+    with open(path, "wb") as f:
+        f.write(upload.getvalue())
+    return path
+
+
+def warn_if_not_ocr(upload):
+    warning = ocr_warning(upload.name, upload.getvalue()) if upload is not None else ""
+    if warning:
+        st.warning(warning)
+
+
 def start_filing(case_number, uploads, pos_type, eservice_only=False):
     """Check the form, save the uploaded files where the upload code can read them, and begin: the court filing, or
     with ``eservice_only`` just the e-service."""
@@ -127,19 +144,14 @@ def start_filing(case_number, uploads, pos_type, eservice_only=False):
         folder = tempfile.mkdtemp(prefix="selfrep_")
         files = {}
         for key, upload in uploads.items():
-            files[key] = ""
-            if upload is not None:
-                os.makedirs(os.path.join(folder, key))  # one folder each: two uploads may share a file name
-                files[key] = os.path.join(folder, key, os.path.basename(upload.name))
-                with open(files[key], "wb") as f:
-                    f.write(upload.getvalue())
+            files[key] = save_upload(folder, key, upload) if upload is not None else ""
         if eservice_only:
-            context = already_filed(st.session_state.client, case_number.strip(), pos_type)
+            context = already_filed(st.session_state.client, case_number.strip())
         else:
             context = FilingContext(st.session_state.client, case_number.strip())
-            context.data.update({"attorney": SELF_REPRESENTED, "pos_type": pos_type})
+            context.data.update({"attorney": SELF_REPRESENTED})
         st.session_state.filing_count += 1
-        st.session_state.job = {"id": st.session_state.filing_count, "context": context, "files": files,
+        st.session_state.job = {"id": st.session_state.filing_count, "context": context, "files": order_files(files, pos_type),
                                 "folder": folder, "eservice_only": eservice_only, "court_filed": eservice_only}
         st.session_state.message = None
         st.session_state.stage = "preparing_eservice" if eservice_only else "finding"
@@ -185,6 +197,30 @@ def filer_dialog(job):
     cancel_button()
 
 
+@st.dialog("No fee waiver", width="large", dismissible=False)
+def waiver_dialog(job):
+    parties = job["missing_waiver"]
+    names = ", ".join(p.name for p in parties)
+    st.warning(f"OneLegal has no fee waiver on file for {names}, and no Fee Waiver 1 was uploaded. "
+               "You may be charged court fees.")
+    upload = st.file_uploader("Upload FW-1", type=FILE_TYPES, key=f"late_waiver_{job['id']}")
+    warn_if_not_ocr(upload)
+    owner = st.selectbox("Whose fee waiver is it?", range(len(parties)), index=0 if len(parties) == 1 else None,
+                         format_func=lambda i: parties[i].label(), key=f"late_owner_{job['id']}")
+    if st.button("Continue with FW-1", type="primary"):
+        if upload is None:
+            st.error("Upload the FW-1 first.")
+        elif owner is None:
+            st.error("Choose whose fee waiver it is.")
+        else:
+            job["files"]["waiver"] = save_upload(job["folder"], "waiver", upload)
+            job["context"].data["fee_waiver_party"] = parties[owner]
+            go_to("finishing")
+    if st.button("Continue without a fee waiver"):
+        go_to("finishing")
+    cancel_button()
+
+
 @st.dialog("E-service", width="large", dismissible=False)
 def eservice_dialog(job):
     info = job["eservice_info"]
@@ -222,13 +258,21 @@ def eservice_dialog(job):
 
 
 @st.dialog("Review before submitting", width="large", dismissible=False)
-def review_dialog(job, warning, button, next_stage):
+def review_dialog(job, context, warning, button, next_stage):
     st.write("This is what is about to be submitted:")
     st.text(job["summary"])
     with st.expander("What OneLegal's review page says"):
         st.text(job["onelegal_text"])
     st.warning(warning)
-    if st.button(button, type="primary"):
+    balance = balance_warning(context)
+    if balance and job.get("confirm_balance") == next_stage:  # the final warning, after the button was pressed once
+        st.error(f"{balance}\n\nSubmit anyway?")
+        if st.button("Yes, submit anyway", type="primary"):
+            go_to(next_stage)
+    elif st.button(button, type="primary"):
+        if balance:
+            job["confirm_balance"] = next_stage
+            st.rerun()
         go_to(next_stage)
     cancel_button()
 
@@ -258,6 +302,8 @@ st.caption("Logged in to OneLegal" if st.session_state.client else "Not logged i
 case_number = st.text_input("Case Number", disabled=busy)
 uploads = {key: st.file_uploader(label, type=FILE_TYPES, key=f"{key}_{st.session_state.upload_round}", disabled=busy)
            for key, label in FILE_FIELDS}
+for upload in uploads.values():
+    warn_if_not_ocr(upload)
 pos, pos_type = uploads["pos"], None
 if pos is not None:
     pos_type = proof_of_service_type(pos.name)
@@ -268,7 +314,7 @@ if pos is not None:
         picked = st.radio("What should the Proof of Service be filed as?", names, index=None, key=f"pos_type_{pos.name}",
                           disabled=busy)
         pos_type = POS_TYPES[names.index(picked)] if picked else None
-find_case = st.button("Find Case", type="primary", disabled=busy)
+find_case = st.button("File docs", type="primary", disabled=busy)
 eserve_only = st.button("E-serve only", disabled=busy)
 st.caption("E-serve only is for a case already filed with the court. It files nothing, and sends the Answer, Demand for "
            "Jury Trial and Proof of Service uploaded above.")
@@ -298,13 +344,21 @@ elif stage == "filer":
     filer_dialog(job)
 
 elif stage == "filing":
-    run_stage("Uploading documents...", lambda report: file_documents(job["context"], job["files"], report))
+    run_stage("Uploading documents...", lambda report: upload_documents(job["context"], job["files"], report))
+    job["missing_waiver"] = parties_without_waiver(job["context"], job["files"])
+    go_to("waiver" if job["missing_waiver"] else "finishing")
+
+elif stage == "waiver":
+    waiver_dialog(job)
+
+elif stage == "finishing":
+    run_stage("Finishing the filing...", lambda report: finish_filing(job["context"], job["files"], report))
     job["summary"] = filing_summary(job["context"], job["files"])
     job["onelegal_text"] = review_summary(job["context"].page)
     go_to("review")
 
 elif stage == "review":
-    review_dialog(job, COURT_WARNING, "Submit filing to court", "submitting")
+    review_dialog(job, job["context"], COURT_WARNING, "Submit filing to court", "submitting")
 
 elif stage == "submitting":
     context = run_stage("Submitting the filing...",
@@ -337,7 +391,7 @@ elif stage == "sending_eservice":
     go_to("eservice_review")
 
 elif stage == "eservice_review":
-    review_dialog(job, ESERVICE_WARNING, "Submit e-service", "submitting_eservice")
+    review_dialog(job, job["eservice_context"], ESERVICE_WARNING, "Submit e-service", "submitting_eservice")
 
 elif stage == "submitting_eservice":
     context = run_stage("Submitting the e-service...", lambda report: FilingWorkflow([SubmitOrderStep()]).run(
