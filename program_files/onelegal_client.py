@@ -60,6 +60,7 @@ COURT_LOCATION_BY_PREFIX = {
     "TR": "Torrance", "VE": "Van Nuys", "VW": "Van Nuys", "WC": "West Covina", "WH": "Whittier"}
 ORDER_INFO_URL = f"https://{PLATFORM_HOST}/JtiOrderInfo"
 START_FILING_ORDER_URL = f"https://{PLATFORM_HOST}/MatterSubsequentFiling/StartFilingOrder"
+START_ESERVICE_ORDER_URL = f"https://{PLATFORM_HOST}/MatterSubsequentFiling/StartEServiceOrder"
 DOCUMENT_TYPES_URL = f"https://{PLATFORM_HOST}/JtiOrderDocumentAdd/GetDocumentTypes"
 DOCUMENT_DETAILS_URL = f"https://{PLATFORM_HOST}/JtiOrderDocumentAdd/GetDocumentDetails"
 PARTICIPANTS_URL = f"https://{PLATFORM_HOST}/DocumentMetaData/GetParticipants"
@@ -985,6 +986,16 @@ class OneLegalClient:
                 "Find Case again.")
         return page
 
+    def start_eservice_order(self, matter_id, matter_case_id):
+        """Open the Order Info page of a new e-service only order (nothing is filed with the court)."""
+        page = self._page(self._get(START_ESERVICE_ORDER_URL,
+                                    params={"matterId": matter_id, "matterCaseId": matter_case_id}),
+                          "StartEServiceOrder")
+        if page.status >= 400 or not any(f.id == "JtiOrderInfoForm" for f in page.forms()):
+            raise OneLegalError(f"OneLegal would not start an e-service order (HTTP {page.status}, "
+                                f"{page.error_text() or page.title() or page.url}).")
+        return page
+
     def get_filing_attorneys(self, include_self_represented=False):
         """The attorneys OneLegal offers on the Order Info page's dropdown, as ``FilingAttorney`` objects.
 
@@ -1386,6 +1397,14 @@ class OrderInfoStep(FormStep):
         if location not in (None, "", 0, "0"):
             values["LocationId"] = str(location)  # a new attorney has no location of their own: the firm's usual one
         return values
+
+
+class EServiceOrderInfoStep(OrderInfoStep):
+    """Order Info for an e-service only order: the same page, sent as OneLegal's own e-service request sends it."""
+    name = "E-service order info"
+
+    def values(self, ctx):
+        return {**super().values(ctx), "GenericOrderType": "SOP", "AssignmentType": "eService"}
 
 
 def jquery_form_data(value, prefix):
