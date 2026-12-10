@@ -23,6 +23,16 @@ POS_NOT_SUMMONS = DocumentType("POS140", "Proof of Service (not Summons and Comp
 POS_BY_MAIL = DocumentType("POS150", "Proof of Service by Mail")
 POS_TYPES = (POS_NOT_SUMMONS, POS_BY_MAIL)
 
+# An e-service order has its own numbered list of document types: the court's codes above leave the served documents
+# without names there. Court code -> (e-service type, description). The list has no jury demand, so that one is a
+# "Request" described as what it is.
+ESERVICE_TYPES = {
+    ANSWER.value: (DocumentType("5", "Answer"), ""),
+    JURY_DEMAND.value: (DocumentType("44", "Request"), "Demand for Jury Trial"),
+    POS_NOT_SUMMONS.value: (DocumentType("41", "Proof of Service"), ""),
+    POS_BY_MAIL.value: (DocumentType("41", "Proof of Service"), "by Mail"),
+}
+
 # (key, label on the page)
 FILE_FIELDS = (
     ("answer", "Answer"),
@@ -83,15 +93,24 @@ def _run(context, step):
     FilingWorkflow([step]).run(context)
 
 
-def _add_documents(context, files, extras, report, lead_step):
-    """The Answer as the lead document (added with ``lead_step``), then the others."""
-    report("Uploading the Answer...")
-    context.data.update({"document_type": ANSWER, "file_path": files["answer"], "description": ""})
-    _run(context, lead_step)
-    for document_type, path in extra_documents(context, files, extras):
+def _court_type(document_type):
+    return document_type, ""
+
+
+def _eservice_type(document_type):
+    return ESERVICE_TYPES[document_type.value]
+
+
+def _add_documents(context, files, extras, report, lead_step, type_for=_court_type):
+    """The Answer as the lead document (added with ``lead_step``), then the others. ``type_for`` turns each into the
+    ``(type, description)`` this kind of order wants."""
+    documents = [(ANSWER, files["answer"], lead_step)]
+    documents += [(t, path, AddDocumentStep()) for t, path in extra_documents(context, files, extras)]
+    for document_type, path, step in documents:
         report(f"Uploading the {document_type.text}...")
-        context.data.update({"document_type": document_type, "file_path": path})
-        _run(context, AddDocumentStep())
+        sent_type, description = type_for(document_type)
+        context.data.update({"document_type": sent_type, "file_path": path, "description": description})
+        _run(context, step)
     report("Continuing...")
     _run(context, ContinueFromDocumentsStep())
 
@@ -134,7 +153,7 @@ def prepare_eservice(court, client, files, report):
     context.page = client.start_eservice_order(context.match.matter_id, context.match.matter_case_id)
     _run(context, EServiceOrderInfoStep())
     # An e-service order's document form need not ask who is filing, so the Answer is added like any other document
-    _add_documents(context, files, ESERVICE_EXTRAS, report, AddDocumentStep())
+    _add_documents(context, files, ESERVICE_EXTRAS, report, AddDocumentStep(), _eservice_type)
     if filer_info_parties(context.page):
         _run(context, ContinueFromFilerInfoStep())
     info = eservice_info(context.page)
@@ -179,9 +198,13 @@ def send_eservice_choices(context, info, recipients, include_submitter, report):
         raise WorkflowError(problem)
 
 
-def _document_lines(context, files, extras):
-    lines = [f"  {ANSWER.text} (lead document): {os.path.basename(files['answer'])}"]
-    return lines + [f"  {t.text}: {os.path.basename(path)}" for t, path in extra_documents(context, files, extras)]
+def _document_lines(context, files, extras, type_for=_court_type):
+    def title(document_type):
+        sent_type, description = type_for(document_type)
+        return f"{sent_type.text} ({description})" if description else sent_type.text
+
+    lines = [f"  {title(ANSWER)} (lead document): {os.path.basename(files['answer'])}"]
+    return lines + [f"  {title(t)}: {os.path.basename(path)}" for t, path in extra_documents(context, files, extras)]
 
 
 def filing_summary(context, files):
@@ -206,5 +229,5 @@ def filing_summary(context, files):
 def eservice_summary(context, files):
     """What is about to be e-served, in words."""
     return "\n".join([f"Case: {context.case_number}", "E-service only (nothing more is filed with the court).",
-                      "", "Documents:", *_document_lines(context, files, ESERVICE_EXTRAS), "",
+                      "", "Documents:", *_document_lines(context, files, ESERVICE_EXTRAS, _eservice_type), "",
                       "E-serve: " + ", ".join(context.data["eservice_names"])])
