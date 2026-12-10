@@ -520,6 +520,23 @@ def find_party_requests(html):
     return requests_found
 
 
+def find_grid_labelled(html, label):
+    """The ``identificationId`` of the party grid headed ``label`` ("As To"), or "". Some forms (a Proof of Service)
+    ask for both their lists with the same filter, so only the heading tells them apart."""
+    blocks = list(re.finditer(r"identificationId\s*:\s*[\"'](" + _GUID + r")[\"']", html or ""))
+    for block, following in zip(blocks, blocks[1:] + [None]):
+        heading = re.search(r'class="inputLabel">\s*([^<]*?)\s*<', html[block.end():following.start() if following else len(html)])
+        if heading and heading.group(1).lower() == label.lower():
+            return block.group(1).lower()
+    return ""
+
+
+def single_choice_field(html, identification_id):
+    """The name of the radio buttons of a grid that takes only one party, or "" for a grid with check boxes."""
+    match = re.search(f"(?i)grid{re.escape(identification_id)}IsSelected", html or "") if identification_id else None
+    return match.group(0) if match else ""
+
+
 # The lead document types the office files, as (name OneLegal shows, its code). A fixed list on purpose: it is not
 # loaded from OneLegal (GetDocumentTypes offers ~370 types). A type's code is the value sent as ``DocumentType``.
 LEAD_DOCUMENT_TYPES = (
@@ -1139,7 +1156,8 @@ class OneLegalClient:
         in by OneLegal). Raises ``OneLegalError`` with OneLegal's message if any step is refused."""
         self.store_file(path, document_id, storage_put)
         data = {"name": os.path.basename(path)}
-        data.update({f"model[{name}]": value for name, value in fields.items()})
+        # "MetaData.MetaDataItems[0].StringValue" goes as model[MetaData][MetaDataItems[0]][StringValue], as the page sends it
+        data.update({"model[" + "][".join(name.split(".")) + "]": value for name, value in fields.items()})
         saved = self._post(SAVE_FILE_URL, data=data, headers={"X-Requested-With": "XMLHttpRequest",
                                                               "Referer": DOCUMENTS_URL})
         if self._went_to_login(saved):
@@ -1358,11 +1376,17 @@ class FormStep(WorkflowStep):
     def values(self, ctx):
         return {}
 
+    def omit(self, ctx):
+        """Names of the page's fields not to send (ones its scripts disable). Asked after ``values``."""
+        return ()
+
     def run(self, ctx):
         if ctx.page is None:
             raise WorkflowError(f"'{self.name}' needs a page from the step before it.")
         form = ctx.page.form(self.form)
         values = dict(self.values(ctx))
+        for name in self.omit(ctx):
+            form.fields.pop(name, None)
         if self.submit and self.submit in form.submits:
             values[self.submit] = form.submits[self.submit]
         page = ctx.client.submit_form(ctx.page, form, **values)
@@ -1371,6 +1395,13 @@ class FormStep(WorkflowStep):
             raise WorkflowError(f"OneLegal did not accept '{self.name}': {reason}. "
                                 "(A copy of the page was saved if page copies are turned on.)")
         return page
+
+
+# The Order Info page's "add an attorney" boxes
+ADD_ATTORNEY_FIELDS = (
+    "EfmAttorneyId", "AttorneyFirstName", "AttorneyMiddleName", "AttorneyLastName", "AttorneyBar", "AttorneyFirmName",
+    "AttorneyStreetAddress", "AttorneyCity", "AttorneyState", "AttorneyPostalCode", "AttorneyEmail",
+    "AttorneyPhoneNumber")
 
 
 class OrderInfoStep(FormStep):
@@ -1393,9 +1424,38 @@ class OrderInfoStep(FormStep):
         ctx.data["attorney_choice"] = attorney
         if attorney.contact_id == NEW_ATTORNEY_ID:
             return self.new_attorney_values(ctx, attorney)
+        if attorney.self_represented:
+            return self.self_represented_values(ctx)
         values = {"AttorneyId": attorney.contact_id}
-        if not attorney.self_represented and attorney.location_id not in (None, "", 0):  # picking an attorney in the dropdown also sets their location
+        if attorney.location_id not in (None, "", 0):  # picking an attorney in the dropdown also sets their location
             values["LocationId"] = str(attorney.location_id)
+        return values
+
+    def omit(self, ctx):
+        # Choosing "Self Represented" disables the page's "add attorney" boxes, so a browser does not send them
+        return ADD_ATTORNEY_FIELDS if ctx.data["attorney_choice"].self_represented else ()
+
+    def self_represented_values(self, ctx):
+        """What the page sends for "Self Represented". It loads with the logged-in contact chosen, which fills in
+        their firm location and email notification, and both stay when the choice is changed. Without the location
+        OneLegal rejects the order afterwards ("the attorney data was not captured")."""
+        fields = ctx.page.form(self.form).fields
+        contact_id = fields.get("EmailNotificationsList.ContactId", "")
+        me = next((a for a in ctx.client.get_filing_attorneys() if a.contact_id == contact_id), None)
+        if me is None or me.location_id in (None, "", 0):
+            raise WorkflowError("Could not find your firm location in OneLegal's attorney list, which OneLegal needs "
+                                "even for a self-represented filing. Nothing was submitted.")
+        values = {"AttorneyId": "0", "LocationId": str(me.location_id)}
+        if "NewLocation" in fields:
+            values["NewLocation"] = "false"  # the page's script rewrites it in lower case
+        email = str(_pick(me.raw, "EmailAddress") or "").strip()
+        if email and "EmailNotificationsList.IsAttorneyInitialized" in fields:
+            values.update({"EmailNotificationsList.IsAttorneyInitialized": "true",
+                           "email-notifications-add-firm-contacts-multiselect": email,
+                           "EmailNotificationsList.Items[0].EmailAddress": email,
+                           # a checked box and its hidden twin, as the page sends them
+                           "EmailNotificationsList.Items[0].SendNotifications": ["true", "false"],
+                           "EmailNotificationsList.Items[0].SendInvoice": "false"})
         return values
 
     @staticmethod
@@ -1466,6 +1526,12 @@ def value_field_for_grid(view, identification_id, what):
     raise WorkflowError(f"Could not tell which of OneLegal's fields holds the {what} (no field belongs to grid "
                         f"{identification_id or '(none found)'}). Fields seen: " + ", ".join(view.field_names())
                         + ". Nothing was uploaded; send this list so the step can be set up.")
+
+
+# The attorney boxes of a document form that its script leaves out when no attorney is added
+BLANK_ATTORNEY_SUFFIXES = tuple(".Attorney." + name for name in (
+    "FirstName", "MiddleName", "LastName", "BarNumber", "FirmName", "AddressType", "Address", "City", "State",
+    "PostalCode", "Email", "PhoneType", "PhoneNumber"))
 
 
 # What OneLegal asks for when "Are you Self Represented?" is ticked: (key in the contact dict, field name suffix, label,
@@ -1559,7 +1625,10 @@ class AddDocumentStep(WorkflowStep):
         requests_found = find_party_requests(view.html)
         has_parties = self.require_party_fields or FILED_BY_FILTER in requests_found
         # An additional document's form may ask only "Filed By", with no "As To" list
-        has_as_to = self.require_party_fields or PLAINTIFF_FILTER in requests_found
+        as_to_grid, as_to_filter = requests_found.get(PLAINTIFF_FILTER), PLAINTIFF_FILTER
+        if not as_to_grid:  # a Proof of Service lists every party under "As To"
+            as_to_grid, as_to_filter = find_grid_labelled(view.html, "As To"), FILED_BY_FILTER
+        has_as_to = self.require_party_fields or bool(as_to_grid)
         if has_parties:
             missing = [label for key, label in party_keys if (key != "as_to" or has_as_to) and not data.get(key)]
             if missing:
@@ -1568,7 +1637,7 @@ class AddDocumentStep(WorkflowStep):
         if has_parties:
             party_field = value_field_for_grid(view, requests_found.get(FILED_BY_FILTER), "filing party")
             if has_as_to:
-                as_to_field = value_field_for_grid(view, requests_found.get(PLAINTIFF_FILTER), "'as to' party")
+                as_to_field = value_field_for_grid(view, as_to_grid, "'as to' party")
         attorney = data.get("filer_attorney") if has_parties else None
         attorney_field = None
         attorney_party = None
@@ -1593,11 +1662,18 @@ class AddDocumentStep(WorkflowStep):
         values = {**form.fields, **view.all_fields(), "DocumentType": data["document_type"].value, "IsTypeModified": "true",
                   "Description": description}
         if has_parties:
-            values[party_field] = self.select_parties(ctx, complaint_id, requests_found.get(FILED_BY_FILTER),
-                                                      FILED_BY_FILTER, data.get("filing_parties") or [data["filing_party"]])
+            filed_by_grid = requests_found.get(FILED_BY_FILTER)
+            radios = single_choice_field(view.html, filed_by_grid)
+            filers = data.get("filing_parties") or [data["filing_party"]]
+            values[party_field] = self.select_parties(ctx, complaint_id, filed_by_grid, FILED_BY_FILTER,
+                                                      filers[:1] if radios else filers, single=bool(radios))
+            if radios:
+                values[radios] = "on"
+            else:
+                values["IsSelected"] = "false"  # the grid's check box column, as the page sends it
             if as_to_field:
-                values[as_to_field] = self.select_parties(ctx, complaint_id, requests_found.get(PLAINTIFF_FILTER),
-                                                          PLAINTIFF_FILTER, data.get("as_to_parties") or [data["as_to"]])
+                values[as_to_field] = self.select_parties(ctx, complaint_id, as_to_grid, as_to_filter,
+                                                          data.get("as_to_parties") or [data["as_to"]])
         if attorney_field:
             values[attorney_field] = ctx.client.select_party(attorney_party, single=True)
         values.update(new_attorney_values)
@@ -1607,15 +1683,21 @@ class AddDocumentStep(WorkflowStep):
             values.update(self_represented_contact_values(names, data.get("self_rep_contact")))
         if has_parties and len(self_represented_fields) == 1:  # the "Are you Self Represented?" check box
             values[self_represented_fields[0]] = "true" if attorney is not None and attorney.self_represented else "false"
+        if attorney is not None and attorney.self_represented:
+            values = {name: value for name, value in values.items() if not name.endswith(BLANK_ATTORNEY_SUFFIXES)}
+        for name in ("IsEword", "DocxRequired"):  # the page's script rewrites these in lower case
+            if name in values:
+                values[name] = str(values[name]).lower()
         ctx.client.upload_document(data["file_path"], form.fields.get("DocumentId", ""), values)
         return ctx.client.get_page(DOCUMENTS_URL, "JtiOrderDocuments")
 
 
-    def select_parties(self, ctx, complaint_id, grid_id, metadata_filter, chosen):
+    def select_parties(self, ctx, complaint_id, grid_id, metadata_filter, chosen, single=False):
         """Select every party in ``chosen`` in one grid; the form field's value is all their ids, comma-joined."""
         ids = []
         for party in chosen:
-            answer = ctx.client.select_party(self.current_party(ctx, complaint_id, grid_id, metadata_filter, party))
+            answer = ctx.client.select_party(self.current_party(ctx, complaint_id, grid_id, metadata_filter, party),
+                                             single=single)
             ids.extend(i for i in answer.split(",") if i not in ids)  # OneLegal may answer with the earlier picks too
         return ",".join(ids)
 

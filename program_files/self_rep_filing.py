@@ -24,11 +24,11 @@ POS_BY_MAIL = DocumentType("POS150", "Proof of Service by Mail")
 POS_TYPES = (POS_NOT_SUMMONS, POS_BY_MAIL)
 
 # An e-service order has its own numbered list of document types: the court's codes above leave the served documents
-# without names there. Court code -> (e-service type, description). The list has no jury demand, so that one is a
-# "Request" described as what it is.
+# without names there. Court code -> (e-service type, description). The list has no jury demand, so that one is
+# sent as "Other".
 ESERVICE_TYPES = {
     ANSWER.value: (DocumentType("5", "Answer"), ""),
-    JURY_DEMAND.value: (DocumentType("44", "Request"), "Demand for Jury Trial"),
+    JURY_DEMAND.value: (DocumentType("59", "Other"), ""),
     POS_NOT_SUMMONS.value: (DocumentType("41", "Proof of Service"), ""),
     POS_BY_MAIL.value: (DocumentType("41", "Proof of Service"), "by Mail"),
 }
