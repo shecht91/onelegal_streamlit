@@ -72,6 +72,7 @@ PARTY_EDIT_FILE_URL = f"https://{PLATFORM_HOST}/JtiOrderFilerInfo/SaveFile"
 ESERVICE_URL = f"https://{PLATFORM_HOST}/OrderEService"
 ESERVICE_CONTINUE_URL = f"https://{PLATFORM_HOST}/OrderEService/Continue"
 ESERVICE_SKIP_URL = f"https://{PLATFORM_HOST}/OrderEService/Skip"
+ESERVICE_ADD_URL = f"https://{PLATFORM_HOST}/OrderEService/ServiceRecipient_Create"  # the eService list's ADD NEW RECORD
 REVIEW_URL = f"https://{PLATFORM_HOST}/JtiOrderReview"
 REVIEW_SUBMIT_URL = f"https://{PLATFORM_HOST}/JtiOrderReview/Submit"
 FEES_TYPES_URL = f"https://{PLATFORM_HOST}/DocumentMetaData/GetFeesTypes"
@@ -81,7 +82,7 @@ SAS_TOKEN_URL = "https://olapi.onelegal.com/api/SasToken"  # hands out a one-fil
 FILING_ATTORNEYS_URL = f"https://{PLATFORM_HOST}/JtiFilingAttorney/GetAttorneys"  # feeds the Order Info page's attorney dropdown
 
 REQUEST_TIMEOUT = 30  # seconds, for every OneLegal HTTP call (same as InfoTrack)
-LOGIN_TIMEOUT = 180   # seconds to finish the browser login (leaves room for a verification code)
+LOGIN_TIMEOUT = 180   # seconds to finish the browser login (OneLegal can be slow)
 
 # The AddEfm page lists every e-filing provider in a status table (rows of "EFM Name" | "Status"). Seen when
 # connected: the row "eFileCA" | "Access Granted." (other providers, e.g. eFile Nevada, show "Register an existing
@@ -180,8 +181,7 @@ def login_with_browser(username, password, driver=None, timeout=LOGIN_TIMEOUT, s
 
     OneLegal's login is two steps on idp.onelegal.com: the email field (id ``username``) and Continue, then the
     password field (id ``password``) and Continue. Each step is waited for, rather than assumed, because the
-    password field only appears after the email step. A verification code (if the account asks for one) can be
-    typed into the open window; the wait lasts ``timeout`` seconds in total.
+    password field only appears after the email step. The wait lasts ``timeout`` seconds in total.
 
     ``driver`` is for tests; normally a new Edge/Chrome window is opened and always closed again.
     ``status`` is an optional ``callable(str)`` for progress messages.
@@ -218,14 +218,13 @@ def login_with_browser(username, password, driver=None, timeout=LOGIN_TIMEOUT, s
             password_field = WebDriverWait(driver, remaining()).until(EC.element_to_be_clickable((By.ID, "password")))
             password_field.send_keys(password)
             driver.find_element(By.CSS_SELECTOR, "button[name='Input.Button']").click()
-            say("Waiting for OneLegal (type any verification code in the browser window)...")
+            say("Waiting for OneLegal...")
         try:
             WebDriverWait(driver, remaining()).until(
                 lambda d: urlparse(d.current_url).hostname == PLATFORM_HOST)
         except Exception as e:
             raise OneLegalLoginError(
-                "OneLegal did not finish signing in. Check the email and password, and that no verification "
-                "step was left waiting in the browser window.") from e
+                "OneLegal did not finish signing in. Check the email and password.") from e
         cookies = driver.get_cookies()
         if not cookies:
             raise OneLegalLoginError("Signed in, but the browser returned no cookies.")
@@ -1235,6 +1234,22 @@ class OneLegalClient:
         if response.status_code >= 400:
             raise OneLegalError(f"OneLegal did not skip eService (HTTP {response.status_code}).")
 
+    def add_eservice_recipient(self, name, email):
+        """Add someone to the order's eService list, as the page's "ADD NEW RECORD" does. Returns their recipient id."""
+        data = {"sort": "", "group": "", "filter": "", "RecipientId": "0", "PartyToServe": name, "Email": email,
+                "ParentRecipientId": "", "ParentRecipientName": "", "IsRecipientSelected": "true", "ContactId": "",
+                "EfmServiceContactId": "", "NameType": "", "TypeCode": "", "TypeCodeName": "", "PartySequence": "",
+                "HideDelete": "false"}
+        response = self._post(ESERVICE_ADD_URL, data=data,
+                              headers={"X-Requested-With": "XMLHttpRequest", "Referer": ESERVICE_URL})
+        answer = self._read_json(response, "new eService recipient", "ServiceRecipient_Create")
+        if isinstance(answer, dict) and _pick(answer, "Errors"):
+            raise OneLegalError(f"OneLegal did not add the recipient: {_pick(answer, 'Errors')}")
+        added = next((r for r in self._records(answer) if _pick(r, "RecipientId")), None)
+        if response.status_code >= 400 or added is None:
+            raise OneLegalError(f"OneLegal did not add the recipient (HTTP {response.status_code}).")
+        return str(_pick(added, "RecipientId"))
+
     def get_party_edit_form(self, complaint_id, party_id):
         """What OneLegal's "Edit Party" button loads on the filer information page (a form in a pop-up: fee exemption,
         interpreter, first appearance fees...), as a page; a copy is saved when page copies are turned on."""
@@ -1357,7 +1372,8 @@ class OrderInfoStep(FormStep):
 
     def values(self, ctx):
         wanted = ctx.data.get("attorney", "")
-        if isinstance(wanted, FilingAttorney):
+        # Not isinstance: when Streamlit reloads changed code, a choice made before the reload is of the old class
+        if hasattr(wanted, "contact_id"):
             attorney = wanted
         else:
             attorney = choose_attorney(ctx.client.get_filing_attorneys(), wanted)
@@ -1572,7 +1588,9 @@ class AddDocumentStep(WorkflowStep):
         if attorney_field:
             values[attorney_field] = ctx.client.select_party(attorney_party, single=True)
         values.update(new_attorney_values)
-        if attorney is not None and attorney.self_represented:
+        # Some documents' forms ask only "Filed By": no self-represented box or contact fields, so none are sent
+        asks_contact = bool(self_represented_fields) or any(".ContactValue." in n for n in names)
+        if attorney is not None and attorney.self_represented and asks_contact:
             values.update(self_represented_contact_values(names, data.get("self_rep_contact")))
         if has_parties and len(self_represented_fields) == 1:  # the "Are you Self Represented?" check box
             values[self_represented_fields[0]] = "true" if attorney is not None and attorney.self_represented else "false"

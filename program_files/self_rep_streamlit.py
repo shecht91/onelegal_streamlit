@@ -10,7 +10,7 @@ this whole script on every click, so where the filing has got to is kept in ``st
     e-service:     preparing_eservice -> [recipients pop-up] -> sending_eservice -> [review pop-up] -> submitting_eservice
 
 Once the court filing is sent, anything that stops the e-service leads to ``eservice_failed``, where it can be tried
-again without filing a second time.
+again without filing a second time. "E-serve only" starts at ``preparing_eservice``, for a case filed earlier.
 """
 import os
 import shutil
@@ -23,8 +23,9 @@ from onelegal_client import (
     SELF_REP_CONTACT_FIELDS, SELF_REPRESENTED, SubmitOrderStep, login_with_browser, review_summary,
 )
 from self_rep_filing import (
-    CANCELLED, COURT_WARNING, ESERVICE_CANCELLED, ESERVICE_WARNING, FILE_FIELDS, POS_TYPES, eservice_summary,
-    file_documents, filing_summary, load_parties, prepare_eservice, proof_of_service_type, send_eservice_choices,
+    CANCELLED, COURT_WARNING, ESERVICE_CANCELLED, ESERVICE_WARNING, FILE_FIELDS, POS_TYPES, add_recipient,
+    already_filed, eservice_summary, file_documents, filing_summary, load_parties, prepare_eservice, proof_of_service_type,
+    send_eservice_choices,
 )
 
 FILE_TYPES = ["pdf", "doc", "docx"]
@@ -49,7 +50,7 @@ def fail(text):
         return
     eservice = job.get("eservice_context")
     if eservice and eservice.data.get("submit_sent"):
-        end_filing("error", f"The court filing was sent. {text}")
+        end_filing("error", text if job.get("eservice_only") else f"The court filing was sent. {text}")
     else:
         job["error"] = text
         st.session_state.stage = "eservice_failed"
@@ -88,13 +89,16 @@ def sign_in(email, password):
     if not email.strip() or not password:
         st.session_state.message = ("error", "Enter your OneLegal email and password first.")
         return
+    progress = st.empty()  # holds the login steps, so they can be cleared when it is over
     try:
-        with st.status("Logging in...", expanded=True) as box:
+        with progress.status("Logging in...", expanded=True) as box:
             session = login_with_browser(email.strip(), password, status=box.write)
             client = OneLegalClient.from_browser_session(session)  # no snapshot_dir: OneLegal's pages are not saved
     except Exception as e:
         st.session_state.message = ("error", str(e))
         return
+    finally:
+        progress.empty()
     st.session_state.client = client
     try:
         efile = client.check_efile_ca()
@@ -108,8 +112,9 @@ def sign_in(email, password):
                                                "then log in here again.")
 
 
-def start_filing(case_number, uploads, pos_type):
-    """Check the form, save the uploaded files where the upload code can read them, and begin."""
+def start_filing(case_number, uploads, pos_type, eservice_only=False):
+    """Check the form, save the uploaded files where the upload code can read them, and begin: the court filing, or
+    with ``eservice_only`` just the e-service."""
     if st.session_state.client is None:
         st.session_state.message = ("error", "Log in to OneLegal first.")
     elif not case_number.strip():
@@ -128,13 +133,16 @@ def start_filing(case_number, uploads, pos_type):
                 files[key] = os.path.join(folder, key, os.path.basename(upload.name))
                 with open(files[key], "wb") as f:
                     f.write(upload.getvalue())
-        context = FilingContext(st.session_state.client, case_number.strip())
-        context.data.update({"attorney": SELF_REPRESENTED, "pos_type": pos_type})
+        if eservice_only:
+            context = already_filed(st.session_state.client, case_number.strip(), pos_type)
+        else:
+            context = FilingContext(st.session_state.client, case_number.strip())
+            context.data.update({"attorney": SELF_REPRESENTED, "pos_type": pos_type})
         st.session_state.filing_count += 1
         st.session_state.job = {"id": st.session_state.filing_count, "context": context, "files": files,
-                                "folder": folder}
+                                "folder": folder, "eservice_only": eservice_only, "court_filed": eservice_only}
         st.session_state.message = None
-        st.session_state.stage = "finding"
+        st.session_state.stage = "preparing_eservice" if eservice_only else "finding"
 
 
 # -- the pop-ups --------------------------------------------------------------------------------------
@@ -180,16 +188,31 @@ def filer_dialog(job):
 @st.dialog("E-service", width="large", dismissible=False)
 def eservice_dialog(job):
     info = job["eservice_info"]
-    st.success("The court filing was sent. Now set up the e-service.")
+    if not job.get("eservice_only"):
+        st.success("The court filing was sent. Now set up the e-service.")
     st.write("Who do you want to e-serve?")
     key = f"{job['id']}_{job['eservice_tries']}"
-    chosen = [r for i, r in enumerate(info.recipients)
-              if st.checkbox(r.label(), value=r.selected, key=f"serve_{key}_{i}")]
+    # Keyed by recipient, so ticks stay on the right people when someone new is added
+    chosen = [r for r in info.recipients
+              if st.checkbox(r.label(), value=r.selected, key=f"serve_{key}_{r.recipient_id}")]
     submitter = False
     if info.has_submitter:
         who = " ".join(w for w in (info.submitter_name, info.submitter_email) if w)
         submitter = st.checkbox(f"Also send to the person filing: {who}", value=info.submitter_selected,
                                 key=f"submitter_{key}")
+    added = job.get("added", 0)  # part of the boxes' keys, so they empty after each addition
+    with st.expander("Add a new email address"):
+        new_name = st.text_input("Name", key=f"new_name_{key}_{added}")
+        new_email = st.text_input("Email address", key=f"new_email_{key}_{added}")
+        if st.button("Add recipient"):
+            try:
+                with st.spinner("Adding..."):
+                    job["eservice_info"], _ = add_recipient(job["eservice_context"], new_name, new_email)
+            except Exception as e:  # shown here; the rest of the e-service carries on
+                st.error(str(e))
+            else:
+                job["added"] = added + 1
+                st.rerun()
     if st.button("Continue", type="primary"):
         if chosen or submitter:
             job["choices"] = (chosen, submitter)
@@ -245,9 +268,13 @@ if pos is not None:
         picked = st.radio("What should the Proof of Service be filed as?", names, index=None, key=f"pos_type_{pos.name}",
                           disabled=busy)
         pos_type = POS_TYPES[names.index(picked)] if picked else None
-if st.button("Find Case", type="primary", disabled=busy):
-    start_filing(case_number, uploads, pos_type)
-    if st.session_state.stage == "finding":
+find_case = st.button("Find Case", type="primary", disabled=busy)
+eserve_only = st.button("E-serve only", disabled=busy)
+st.caption("E-serve only is for a case already filed with the court. It files nothing, and sends the Answer, Demand for "
+           "Jury Trial and Proof of Service uploaded above.")
+if find_case or eserve_only:
+    start_filing(case_number, uploads, pos_type, eservice_only=eserve_only)
+    if st.session_state.stage != "start":
         st.rerun()  # redraw with everything above locked while the filing runs
 
 if st.session_state.message:
@@ -294,7 +321,7 @@ elif stage == "preparing_eservice":
     job.pop("eservice_context", None)
     job["eservice_tries"] = job.get("eservice_tries", 0) + 1
     job["eservice_context"], job["eservice_info"] = run_stage(
-        "Court filing sent. Setting up the e-service...",
+        "Setting up the e-service..." if job.get("eservice_only") else "Court filing sent. Setting up the e-service...",
         lambda report: prepare_eservice(job["context"], st.session_state.client, job["files"], report))
     go_to("eservice")
 
@@ -316,19 +343,27 @@ elif stage == "submitting_eservice":
     context = run_stage("Submitting the e-service...", lambda report: FilingWorkflow([SubmitOrderStep()]).run(
         job["eservice_context"], on_step=report))
     if context.data.get("submit_accepted"):
-        end_filing("success", f"The court filing and the e-service for {context.case_number} were sent. Check Orders "
-                              "in OneLegal to confirm they were received.")
+        if job.get("eservice_only"):
+            sent = f"The e-service for {context.case_number} was sent."
+            st.session_state.upload_round += 1
+        else:
+            sent = f"The court filing and the e-service for {context.case_number} were sent."
+        end_filing("success", f"{sent} Check Orders in OneLegal to confirm receipt.")
     else:
         fail("OneLegal showed the Review page again, so the e-service was NOT sent.")
     st.rerun()
 
 elif stage == "eservice_failed":
-    st.error(f"The court filing for {job['context'].case_number} was sent, but the e-service was not.\n\n{job['error']}")
+    case, only = job["context"].case_number, job.get("eservice_only")
+    what = (f"The e-service for {case} was not sent." if only
+            else f"The court filing for {case} was sent, but the e-service was not.")
+    st.error(f"{what}\n\n{job['error']}")
     if st.button("Try e-service again", type="primary"):
         if st.session_state.client is None:
             st.warning("Log in to OneLegal first.")
         else:
             go_to("preparing_eservice")
     if st.button("Close without e-serving"):
-        end_filing("warning", f"The court filing for {job['context'].case_number} was sent. It was NOT e-served.")
+        end_filing("warning", f"The e-service for {case} was NOT sent." if only
+                   else f"The court filing for {case} was sent. It was NOT e-served.")
         st.rerun()
