@@ -25,6 +25,8 @@ import json
 import mimetypes
 import os
 import re
+import shutil
+import sys
 import time
 from email.utils import formatdate
 from dataclasses import dataclass, field
@@ -140,9 +142,26 @@ class BrowserSession:
     user_agent: str = ""
 
 
+def _server_driver(webdriver):
+    """The hidden Chromium on a Linux server such as Streamlit Community Cloud (installed through ``packages.txt``).
+    None when this is not such a machine. Selenium's own downloaded driver does not run there."""
+    browser, driver = shutil.which("chromium"), shutil.which("chromedriver")
+    if not (sys.platform.startswith("linux") and browser and driver):
+        return None
+    from selenium.webdriver.chrome.service import Service
+    options = webdriver.ChromeOptions()
+    options.binary_location = browser
+    for argument in ("--headless=new", "--no-sandbox", "--disable-dev-shm-usage"):  # no screen, runs in a container
+        options.add_argument(argument)
+    return webdriver.Chrome(service=Service(executable_path=driver), options=options)
+
+
 def _default_driver():
-    """Edge, falling back to Chrome: the same choice LASCPage makes."""
+    """On a Linux server, its hidden Chromium; otherwise Edge, falling back to Chrome (the same choice LASCPage makes)."""
     from selenium import webdriver
+    server = _server_driver(webdriver)
+    if server is not None:
+        return server
     chrome_options = webdriver.ChromeOptions()
     edge_options = webdriver.EdgeOptions()
     for option in (chrome_options, edge_options):
