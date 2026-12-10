@@ -153,7 +153,9 @@ def _server_driver(webdriver):
     from selenium.webdriver.chrome.service import Service
     options = webdriver.ChromeOptions()
     options.binary_location = browser
-    for argument in ("--headless=new", "--no-sandbox", "--disable-dev-shm-usage"):  # no screen, runs in a container
+    # No screen, runs in a container. A full-size window: in the small default one, the login page's footer covers
+    # the Continue button.
+    for argument in ("--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--window-size=1920,1080"):
         options.add_argument(argument)
     return webdriver.Chrome(service=Service(executable_path=driver), options=options)
 
@@ -174,6 +176,17 @@ def _default_driver():
         return webdriver.Edge(options=edge_options)
     except Exception:
         return webdriver.Chrome(options=chrome_options)
+
+
+def _press_continue(driver):
+    """Click the login page's Continue button, even if something on the page is lying over it."""
+    from selenium.common.exceptions import ElementClickInterceptedException
+    from selenium.webdriver.common.by import By
+    button = driver.find_element(By.CSS_SELECTOR, "button[name='Input.Button']")
+    try:
+        button.click()
+    except ElementClickInterceptedException:
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'}); arguments[0].click();", button)
 
 
 def login_with_browser(username, password, driver=None, timeout=LOGIN_TIMEOUT, status=None):
@@ -213,11 +226,11 @@ def login_with_browser(username, password, driver=None, timeout=LOGIN_TIMEOUT, s
             say("Entering email...")
             email_field = WebDriverWait(driver, remaining()).until(EC.element_to_be_clickable((By.ID, "username")))
             email_field.send_keys(username)
-            driver.find_element(By.CSS_SELECTOR, "button[name='Input.Button']").click()
+            _press_continue(driver)
             say("Entering password...")
             password_field = WebDriverWait(driver, remaining()).until(EC.element_to_be_clickable((By.ID, "password")))
             password_field.send_keys(password)
-            driver.find_element(By.CSS_SELECTOR, "button[name='Input.Button']").click()
+            _press_continue(driver)
             say("Waiting for OneLegal...")
         try:
             WebDriverWait(driver, remaining()).until(
