@@ -43,6 +43,7 @@ COURT_INFO_URL = f"https://{PLATFORM_HOST}/CourtInfo/"
 START_FILING_URL = f"https://{PLATFORM_HOST}/CreateOrder/Filing"
 DEFAULT_COURT = "Los Angeles County, Superior Court of California"
 DEFAULT_CASE_CATEGORY = "Civil Limited"  # unlawful detainers are limited civil cases
+UNLIMITED_CASE_CATEGORY = "Civil Unlimited"
 # The letters after the year in a Los Angeles case number say which courthouse (26STUD11584 -> Stanley Mosk).
 # OneLegal lists each courthouse as "City, street address (district)".
 # The two letters are the "court location" part of the case number (YY LL CC #####, LASC's case number schematic), and the
@@ -75,6 +76,9 @@ FEES_TYPE_DETAILS_URL = f"https://{PLATFORM_HOST}/DocumentMetaData/GetFeesTypeDe
 SAVE_FILE_URL = f"https://{PLATFORM_HOST}/JtiOrderDocuments/SaveFile"
 SAS_TOKEN_URL = "https://olapi.onelegal.com/api/SasToken"  # hands out a one-file Azure upload address
 FILING_ATTORNEYS_URL = f"https://{PLATFORM_HOST}/JtiFilingAttorney/GetAttorneys"  # feeds the Order Info page's attorney dropdown
+
+# The Order Info page's "Firm Location" dropdown
+FIRM_LOCATIONS_URL = f"https://{PLATFORM_HOST}/Profile/GetCustomerLocationsWithAddress"
 
 REQUEST_TIMEOUT = 30  # seconds, for every OneLegal HTTP call (same as InfoTrack)
 LOGIN_TIMEOUT = 180   # seconds to finish the browser login (OneLegal can be slow)
@@ -783,7 +787,24 @@ class OneLegalClient:
         except ValueError:
             return response.text
 
-    def select_court(self, court, location=""):
+    @staticmethod
+    def choose_case_category(categories, case_number=""):
+        """The name of the case category to search under, from the names OneLegal offers ("" when it offers none).
+
+        A case number with CV after the courthouse letters (26STCV12345) is unlimited civil; anything else is taken to
+        be limited. Without the one wanted, the other civil one is used, then any e-filing category at all."""
+        wanted = [DEFAULT_CASE_CATEGORY, UNLIMITED_CASE_CATEGORY]
+        if str(case_number or "").strip().upper()[4:6] == "CV":
+            wanted.reverse()
+        for kind in wanted:
+            found = next((name for name in categories if kind.lower() in name.lower()), None)
+            if found:
+                return found
+        # "Documents exempt from eFiling" is the paper route, so it is the last resort
+        return next((name for name in categories if name.lower().startswith("efile")),
+                    categories[0] if categories else "")
+
+    def select_court(self, court, location="", case_number=""):
         """Choose the court and courthouse the way the Start page does (Subsequent Filing, State, California, the court,
         the court location, its code) and let OneLegal remember it (``/CourtInfo/Continue``), then open the case search
         page it names. Raises ``OneLegalError`` naming the choices when the court or location cannot be matched."""
@@ -806,22 +827,21 @@ class OneLegalClient:
             # Some courts (Los Angeles) ask for a case category (eFile: Civil Limited, ...) before the courthouse.
             categories = self._court_info("GetLocationCodesByCourt", {"court": court_name})
             categories = [c for c in categories if isinstance(c, dict)] if isinstance(categories, list) else []
-            chosen_category = next((c for c in categories if DEFAULT_CASE_CATEGORY.lower() in
-                                    str(_pick(c, "LocationName") or "").lower()), None)
-            if chosen_category is None:
-                offered = "; ".join(str(_pick(c, "LocationName") or "") for c in categories) or "none"
-                raise OneLegalError(f"{court_name} offers no case category like '{DEFAULT_CASE_CATEGORY}': {offered}.")
-            category = str(_pick(chosen_category, "LocationName"))
+            names = [str(_pick(c, "LocationName") or "") for c in categories]
+            category = self.choose_case_category([n for n in names if n], case_number)
+            if not category:
+                raise OneLegalError(f"{court_name} offers no case category.")
             locations = self._court_info("GetLocationsByLocationName", {"locationName": category})
         else:
             locations = self._court_info("GetLocations", {"court": court_name})
         locations = [r for r in locations if isinstance(r, dict)] if isinstance(locations, list) else []
         names = [str(_pick(r, "CourtLocation") or "") for r in locations]
         chosen = None
-        if location:
-            chosen = next((r for r, n in zip(locations, names) if location.lower() in n.lower()), None)
-        elif len(locations) == 1:
+        if len(locations) == 1:
+            # Taken whatever the case's courthouse is, as the website does: Civil Limited offers only 111 N. Hill
             chosen = locations[0]
+        elif location:
+            chosen = next((r for r, n in zip(locations, names) if location.lower() in n.lower()), None)
         if chosen is None:
             raise OneLegalError(f"Which courthouse of {court_name}? OneLegal offers: {'; '.join(names) or 'none'}. "
                                 f"Searched for '{location}'.")
@@ -845,7 +865,7 @@ class OneLegalClient:
         ``self.lookup_answer`` and a copy is saved)."""
         case_number = str(case_number or "").strip().upper()
         try:
-            self.select_court(court or DEFAULT_COURT, location or self.location_for_case(case_number))
+            self.select_court(court or DEFAULT_COURT, location or self.location_for_case(case_number), case_number)
         except OneLegalError as e:
             self.lookup_answer = str(e)
             return None
@@ -988,6 +1008,20 @@ class OneLegalClient:
             attorneys.append(FilingAttorney(str(contact_id), str(_pick(record, "FullName") or ""),
                                             str(_pick(record, "BarNumber") or ""), _pick(record, "LocationId"), record))
         return attorneys
+
+    def get_firm_location_ids(self):
+        """The ids of the firm's offices, from the Order Info page's "Firm Location" dropdown ([] when it cannot be
+        read)."""
+        response = self._get(FIRM_LOCATIONS_URL, headers={"Accept": "application/json, text/javascript, */*; q=0.01",
+                                                          "X-Requested-With": "XMLHttpRequest"})
+        if self._went_to_login(response):
+            raise OneLegalAuthError("OneLegal asked for a login. Log in to OneLegal again, then retry.")
+        try:
+            data = response.json()
+        except ValueError:
+            return []
+        values = (str(_pick(r, "Value") or "") for r in data if isinstance(r, dict)) if isinstance(data, list) else ()
+        return [value for value in values if value not in ("", "0")]
 
     # -- documents page ----------------------------------------------------
 
@@ -1368,19 +1402,26 @@ class OrderInfoStep(FormStep):
         return ADD_ATTORNEY_FIELDS if ctx.data["attorney_choice"].self_represented else ()
 
     def self_represented_values(self, ctx):
-        """What the page sends for "Self Represented". It loads with the logged-in contact chosen, which fills in
-        their firm location and email notification, and both stay when the choice is changed. Without the location
-        OneLegal rejects the order afterwards ("the attorney data was not captured")."""
+        """What the page sends for "Self Represented": a firm location and an email notification. Without the location
+        OneLegal rejects the order afterwards ("the attorney data was not captured").
+
+        An attorney's own location and email come from the attorney list. Anyone else (a paralegal, a shared firm
+        login) is not on that list, so they come from where the page gets them: the "Firm Location" dropdown and the
+        email recipients the page loads with."""
         fields = ctx.page.form(self.form).fields
         contact_id = fields.get("EmailNotificationsList.ContactId", "")
         me = next((a for a in ctx.client.get_filing_attorneys() if a.contact_id == contact_id), None)
-        if me is None or me.location_id in (None, "", 0):
-            raise WorkflowError("Could not find your firm location in OneLegal's attorney list, which OneLegal needs "
-                                "even for a self-represented filing. Nothing was submitted.")
-        values = {"AttorneyId": "0", "LocationId": str(me.location_id)}
+        location = me.location_id if me is not None else None
+        if location in (None, "", 0):
+            location = next(iter(ctx.client.get_firm_location_ids()), None)
+        if location is None:
+            raise WorkflowError("Could not find your firm location in OneLegal, which it needs even for a "
+                                "self-represented filing. Nothing was submitted.")
+        values = {"AttorneyId": "0", "LocationId": str(location)}
         if "NewLocation" in fields:
             values["NewLocation"] = "false"  # the page's script rewrites it in lower case
-        email = str(_pick(me.raw, "EmailAddress") or "").strip()
+        email = str(_pick(me.raw, "EmailAddress") or "").strip() if me is not None else ""
+        email = email or self.page_recipient_email(ctx.page.html)
         if email and "EmailNotificationsList.IsAttorneyInitialized" in fields:
             values.update({"EmailNotificationsList.IsAttorneyInitialized": "true",
                            "email-notifications-add-firm-contacts-multiselect": email,
@@ -1389,6 +1430,18 @@ class OrderInfoStep(FormStep):
                            "EmailNotificationsList.Items[0].SendNotifications": ["true", "false"],
                            "EmailNotificationsList.Items[0].SendInvoice": "false"})
         return values
+
+    @staticmethod
+    def page_recipient_email(html):
+        """The first email notification recipient the Order Info page loads with ("" when there is none). Its script
+        holds them as ``var recipientsFromModel = [{"EmailAddress": ...}];``."""
+        match = re.search(r"recipientsFromModel\s*=\s*(\[.*?\])\s*;", html or "", re.S)
+        try:
+            recipients = json.loads(match.group(1)) if match else []
+        except ValueError:
+            return ""
+        return next((str(r.get("EmailAddress") or "").strip() for r in recipients
+                     if isinstance(r, dict) and r.get("EmailAddress")), "")
 
     @staticmethod
     def new_attorney_values(ctx, attorney):
