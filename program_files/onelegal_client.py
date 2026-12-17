@@ -2,18 +2,14 @@
 
 The flow, mirroring the other integrations:
 
-  1. ``login_with_browser`` signs in at onelegal.com with Selenium, the same way ``LASCPage`` signs in to the
-     court portal, and hands back the browser's cookies (and user agent).
-  2. ``OneLegalClient`` puts those cookies in a ``requests`` session and, like ``InfoTrackFrame``, checks that the
+  1. ``login_with_browser`` signs in at onelegal.com with Selenium and hands back the browser's cookies (and user agent).
+  2. ``OneLegalClient`` puts those cookies in a ``requests`` session and checks that the
      account is connected to eFile CA (``check_efile_ca``).
   3. ``find_case`` searches the case number and keeps the ``MatterId`` / ``MatterCaseId``;
      ``start_filing_order`` opens the first filing page with them.
   4. ``FilingWorkflow`` runs an ordered list of ``WorkflowStep`` objects, each of which fetches or submits one page.
 
-Things that were NOT verified against the live site (no account was available when this was written), and are
-kept in named constants or small methods so they are easy to correct:
-  * the exact JSON shape of the case search (handled: a bare list, or a dict holding a list);
-  * how eFile CA's NOT-connected state looks on AddEfm (the connected state, "Access Granted.", was seen on a
+I have not verified how eFile CA's NOT-connected state looks on AddEfm (the connected state, "Access Granted.", was seen on a
     real page; anything else in the eFileCA row is treated as not connected), and whether ``start_filing_order``
     is redirected to ``AddEfm`` when it is not connected.
 """
@@ -462,7 +458,7 @@ class DocumentDetails:
     raw: dict = field(default_factory=dict, repr=False)
 
 
-# Field names as seen in a real GetParticipants answer: PartyId, FullName, Role ("Plaintiff"/"Defendant"), RoleCode
+# Field names actually used when I filed a GetParticipants answer: PartyId, FullName, Role ("Plaintiff"/"Defendant"), RoleCode
 # ("PLAIN"/"DEF"), EfmPartyId. ("PartyType" is a number there, so it is deliberately not used.) The other names are
 # fallbacks in case OneLegal's answer differs for another kind of filing.
 _PARTICIPANT_ID_KEYS = ("PartyId", "Id", "ParticipantId", "Value", "ContactId")
@@ -530,7 +526,7 @@ def single_choice_field(html, identification_id):
 
 
 # The lead document types the office files, as (name OneLegal shows, its code). A fixed list on purpose: it is not
-# loaded from OneLegal (GetDocumentTypes offers ~370 types). A type's code is the value sent as ``DocumentType``.
+# loaded from OneLegal (GetDocumentTypes offers ~370 types and I didn't want all of them). A type's code is the value sent as ``DocumentType``.
 LEAD_DOCUMENT_TYPES = (
     ('Answer', 'RES010'),
     ('Application and Order (name extension)', 'APP011'),
@@ -623,8 +619,6 @@ class OneLegalClient:
         self.logger = logger
         self.current_case = None  # the CaseMatch from the last successful find_case
         self.start_route = ""     # how the last filing was opened (see start_filing_order)
-        # The answer to OneLegal's "Are you a party or Attorney on this case?" (asked before it opens a filing on an
-        # unlawful detainer). The owner decided the program answers Yes: it is only used for the firm's own cases.
         self.party_to_case = True
         self.lookup_answer = ""   # what the case lookup said when it did not open a filing
         self.efile = None         # the EfileStatus from the last check_efile_ca
@@ -1084,7 +1078,7 @@ class OneLegalClient:
                                             normalize_role(_first(record, _PARTICIPANT_ROLE_KEYS)), record))
         if records and not participants:
             raise OneLegalError("OneLegal listed parties in a format this program does not recognise (fields: "
-                                + ", ".join(sorted(records[0])) + "). A copy was saved if page copies are turned on.")
+                                + ", ".join(sorted(records[0])))
         return participants
 
     def search_attorneys(self, first_name="", last_name="", bar_number=""):
@@ -1251,7 +1245,7 @@ class OneLegalClient:
 
     def get_party_edit_form(self, complaint_id, party_id):
         """What OneLegal's "Edit Party" button loads on the filer information page (a form in a pop-up: fee exemption,
-        interpreter, first appearance fees...), as a page; a copy is saved when page copies are turned on."""
+        interpreter, first appearance fees...), as a page"""
         response = self._post(PARTY_EDIT_URL, data={"complaintId": str(complaint_id), "partyId": str(party_id)},
                               headers={"X-Requested-With": "XMLHttpRequest", "Referer": FILER_INFO_URL})
         return self._page(response, "AdditionalInfoTagsInit")
@@ -1358,8 +1352,7 @@ class FormStep(WorkflowStep):
         page = ctx.client.submit_form(ctx.page, form, **values)
         if self.advances and urlparse(page.url).path.lower() == urlparse(ctx.page.url).path.lower():
             reason = page.error_text() or "no reason was shown on the page"
-            raise WorkflowError(f"OneLegal did not accept '{self.name}': {reason}. "
-                                "(A copy of the page was saved if page copies are turned on.)")
+            raise WorkflowError(f"OneLegal did not accept '{self.name}': {reason}. ")
         return page
 
 
@@ -1770,7 +1763,7 @@ class AddLeadDocumentStep(AddDocumentStep):
 class ContinueFromDocumentsStep(FormStep):
     """Documents page: press CONTINUE (the page's ``continue-form``, which has no fields of its own) to go on to the
     next page of the order. OneLegal only lets this through once the order has a document. The page it lands on is left
-    in ``ctx.page`` (and saved as a snapshot when page copies are turned on)."""
+    in ``ctx.page``"""
     name = "Continue from documents"
     form = "continue-form"
 
