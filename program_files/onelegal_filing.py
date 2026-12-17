@@ -1,5 +1,4 @@
-"""The steps of a OneLegal filing, with no screen code. Both kinds of filing use it: the attorney's (``onelegal_page``)
-and the self-represented Answer (``self_rep_answer_page`` and ``self_rep_streamlit``).
+"""The steps of a OneLegal filing, with no screen code. Used by ``self_rep_answer_page`` and ``self_rep_streamlit``.
 
 ``files`` says what was uploaded: ``documents`` (``[(document type, path, description)]``, lead document first), plus
 the optional fee waivers ``waiver`` and ``waiver2``. ``waiver2`` is filed with the court but never e-served; it goes
