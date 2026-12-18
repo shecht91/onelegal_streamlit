@@ -140,9 +140,6 @@ def sign_in(email, password):
 
 def search_case(case_number):
     """Look the case up in InfoTrack and keep the result for the sidebar."""
-    if st.session_state.infotrack is None:
-        st.session_state.message = ("error", "Log in first. InfoTrack is not logged in.")
-        return
     try:
         with st.spinner("Searching..."):
             st.session_state.case_info = st.session_state.infotrack.search_case(case_number)
@@ -346,12 +343,16 @@ with st.form("login"):
     log_in = st.form_submit_button("Log in to OneLegal", disabled=not can_log_in)
 if log_in:
     sign_in(email, password)
-st.caption(("Logged in to OneLegal" if st.session_state.client else "Not logged in to OneLegal")
-           + (", InfoTrack" if st.session_state.infotrack else ""))
+logged_in = [site for site, client in (("OneLegal", st.session_state.client), ("InfoTrack", st.session_state.infotrack))
+             if client]
+st.caption("Logged in to " + " and ".join(logged_in) if logged_in else "Not logged in")
 
 case_number = st.text_input("Case Number", disabled=busy)
-if st.button("Search", disabled=busy):
+search_col, search_note = st.columns([1, 3], vertical_alignment="center")
+if search_col.button("Search", disabled=busy or st.session_state.infotrack is None):
     search_case(case_number)
+if st.session_state.infotrack is None:
+    search_note.caption("Log in to InfoTrack to search.")
 with st.sidebar:
     st.header("Case Info")
     if st.session_state.case_info:

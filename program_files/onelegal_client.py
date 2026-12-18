@@ -184,6 +184,15 @@ def _press_continue(driver):
         driver.execute_script("arguments[0].scrollIntoView({block: 'center'}); arguments[0].click();", button)
 
 
+def _login_error(driver):
+    """The error the login page is showing ("Invalid username or password", "Enter a valid email address"), or ""."""
+    from selenium.webdriver.common.by import By
+    for element in driver.find_elements(By.CSS_SELECTOR, "[data-testid='login-error'], [data-testid='email-required-error']"):
+        if element.is_displayed() and element.text.strip():
+            return element.text.strip().splitlines()[0]  # the first line: the page adds a hint about InfoTrack below it
+    return ""
+
+
 def login_with_browser(username, password, driver=None, timeout=LOGIN_TIMEOUT, status=None):
     """Sign in to OneLegal in a real browser window and return its cookies.
 
@@ -223,16 +232,26 @@ def login_with_browser(username, password, driver=None, timeout=LOGIN_TIMEOUT, s
             email_field.send_keys(username)
             _press_continue(driver)
             say("Entering password...")
-            password_field = WebDriverWait(driver, remaining()).until(EC.element_to_be_clickable((By.ID, "password")))
+            def password_or_error(d):  # a bad email is reported by the page at once: do not wait out the timeout
+                error = _login_error(d)
+                if error:
+                    return error
+                field = d.find_element(By.ID, "password")
+                return field if field.is_displayed() and field.is_enabled() else False
+            password_field = WebDriverWait(driver, remaining()).until(password_or_error)
+            if isinstance(password_field, str):
+                raise OneLegalLoginError(f"OneLegal rejected the login: {password_field}")
             password_field.send_keys(password)
             _press_continue(driver)
             say("Waiting for OneLegal...")
-        try:
-            WebDriverWait(driver, remaining()).until(
-                lambda d: urlparse(d.current_url).hostname == PLATFORM_HOST)
+        try:  # signed in, or the login page said why not (a wrong password stays on the page and shows an error)
+            outcome = WebDriverWait(driver, remaining()).until(
+                lambda d: "ok" if urlparse(d.current_url).hostname == PLATFORM_HOST else _login_error(d))
         except Exception as e:
             raise OneLegalLoginError(
                 "OneLegal did not finish signing in. Check the email and password.") from e
+        if outcome != "ok":
+            raise OneLegalLoginError(f"OneLegal rejected the login: {outcome}")
         cookies = driver.get_cookies()
         if not cookies:
             raise OneLegalLoginError("Signed in, but the browser returned no cookies.")
