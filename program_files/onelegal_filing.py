@@ -16,7 +16,7 @@ import pymupdf
 
 from onelegal_client import (
     AddDocumentStep, AddLeadDocumentStep, ContinueFromDocumentsStep, ContinueFromFilerInfoStep, DocumentType,
-    ESERVICE_URL, EServiceOrderInfoStep, EServiceStep, FeeWaiverStep, FILED_BY_FILTER, FilingContext, FilingWorkflow,
+    ErroneouslySuedStep, ESERVICE_URL, EServiceOrderInfoStep, EServiceStep, FeeWaiverStep, FILED_BY_FILTER, FilingContext, FilingWorkflow,
     OneLegalError, PLAINTIFF_FILTER, REVIEW_URL, SkipEServiceStep, WorkflowError, eservice_info,
     filer_info_parties, filing_party_row, find_identification_ids, find_party_requests, review_problem, review_total,
 )
@@ -157,6 +157,9 @@ def parties_without_waiver(context, files):
 def finish_filing(context, files, report):
     """The rest of the court filing, after ``upload_documents``: request the fee waiver, skip e-service. Leaves the
     Review page in ``context.page``."""
+    if context.data.get("erroneously_sued"):  # first: this save can clear a fee exemption
+        report("Marking erroneously sued...")
+        _run(context, ErroneouslySuedStep())
     if files.get("waiver"):
         report("Filing the fee waiver...")
         context.data.update({"filing_party": context.data["fee_waiver_party"], "fee_waiver_file": files["waiver"]})
@@ -271,6 +274,12 @@ def filing_summary(context, files):
     else:
         lines = [f"Case: {context.case_number}", f"Attorney of record: {data['filer_attorney'].label()}",
                  "Filing for: " + names, as_to]
+    for party, true_name in data.get("erroneously_sued") or []:
+        lines.append(f"Erroneously sued as {party.name}. True name: {true_name}")
+    lost = data.get("fee_exemption_lost")
+    if lost:
+        lines.append(f"WARNING: OneLegal showed a fee exemption for {', '.join(lost)} before the erroneously sued change "
+                     "and shows none after it. Check the fee waiver before submitting.")
     lines += ["", "Documents:", *_document_lines(files), ""]
     if not files.get("waiver"):
         lines.append("Fee waiver: none chosen.")

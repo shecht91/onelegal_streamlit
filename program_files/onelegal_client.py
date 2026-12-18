@@ -1211,6 +1211,24 @@ class OneLegalClient:
             raise OneLegalError(f"OneLegal did not save the party (HTTP {response.status_code}).")
         return text
 
+    def save_erroneously_sued(self, edit_page, true_name):
+        """On a party's Edit Party form: tick "Party was erroneously sued", type the party's true name and save, sending
+        what the form's own script sends."""
+        form = edit_page.soup().find("form", id="formAdditionalInfoTags")
+        if form is None or form.find("input", {"name": "ErroneouslySued"}) is None:
+            raise OneLegalError("This party's Edit Party form has no 'Party was erroneously sued' box.")
+        values = additional_info_values(form)
+        values.update({"ErroneouslySued": "true", "ErroneouslySuedTrueName": true_name})
+        values["FileSaved"] = values.get("FileSaved") or "false"
+        if values.get("FeesWaived") != "true":
+            values.pop("FeesType", None)  # the form's script disables the exemption reason while that box is unticked
+        response = self._post(PARTY_EDIT_SAVE_URL, data=values, headers={"X-Requested-With": "XMLHttpRequest",
+                                                                         "Referer": FILER_INFO_URL})
+        if self._went_to_login(response):
+            raise OneLegalAuthError("OneLegal asked for a login. Log in to OneLegal again, then retry.")
+        if response.status_code >= 400:
+            raise OneLegalError(f"OneLegal did not save the party (HTTP {response.status_code}).")
+
     def get_page(self, url, label=""):
         return self._page(self._get(url), label)
 
@@ -1830,6 +1848,35 @@ def filing_party_row(parties, filing_party):
             return party
     name = " ".join(str(filing_party.name).lower().split())
     return next((p for p in parties if " ".join(p.name.lower().split()) == name), None)
+
+
+class ErroneouslySuedStep(WorkflowStep):
+    """Filer information page: mark each party in ``ctx.data["erroneously_sued"]`` (``[(Participant, true name)]``) as
+    erroneously sued, then load the page again and check OneLegal saved it. Must run before ``FeeWaiverStep``: this save
+    can clear a party's fee exemption. Parties that lost one are listed in ``ctx.data["fee_exemption_lost"]``."""
+    name = "Erroneously sued"
+
+    def run(self, ctx):
+        page = ctx.page
+        if page is None or not filer_info_parties(page):
+            page = ctx.client.get_filer_info_page()
+        ctx.data["fee_exemption_lost"] = []
+        for filing_party, true_name in ctx.data["erroneously_sued"]:
+            party = filing_party_row(filer_info_parties(page), filing_party)
+            if party is None:
+                raise WorkflowError(f"{filing_party.name} is not in OneLegal's filer information table, so they could not "
+                                    "be marked as erroneously sued.")
+            edit_page = ctx.client.get_party_edit_form(party.complaint_id, party.party_id)
+            ctx.client.save_erroneously_sued(edit_page, true_name)
+            page = ctx.client.get_filer_info_page()
+            saved = filing_party_row(filer_info_parties(page), filing_party)
+            if (saved is None or not _pick(saved.raw, "ErroneouslySued")
+                    or str(_pick(saved.raw, "ErroneouslySuedTrueName") or "").strip() != true_name):
+                raise WorkflowError(f"OneLegal did not save {filing_party.name} as erroneously sued. Check the party in "
+                                    "OneLegal (Edit Party).")
+            if party.has_fee_exemption and not saved.has_fee_exemption:
+                ctx.data["fee_exemption_lost"].append(filing_party.name)
+        return page
 
 
 class FeeWaiverStep(WorkflowStep):

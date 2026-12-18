@@ -3,6 +3,9 @@
 Start it with "Start Self-Rep Answer Web.bat" in the project folder. It only listens on this computer: signing in
 opens a browser window on the machine running it, and filers' details should not travel over the network.
 
+The same sign-in also logs in to InfoTrack, so the Search button can show the case's details in the sidebar
+(``infotrack_client``). Nothing is uploaded or filed through InfoTrack.
+
 The filing itself is ``onelegal_filing`` / ``onelegal_client``, the same code the desktop page uses. Streamlit reruns
 this whole script on every click, so where the filing has got to is kept in ``st.session_state.stage``:
 
@@ -28,6 +31,7 @@ from onelegal_filing import (
     filing_summary, finish_filing, load_parties, ocr_warning, parties_without_waiver, prepare_eservice,
     send_eservice_choices, upload_documents,
 )
+from infotrack_client import InfoTrackAuthError, InfoTrackClient, InfoTrackError, case_markdown
 from self_rep_filing import FILE_FIELDS, POS_TYPES, already_filed, order_files, proof_of_service_type
 
 FILE_TYPES = ["pdf", "doc", "docx"]
@@ -87,17 +91,35 @@ def cancel_button():
         st.rerun()
 
 
+def infotrack_sign_in(email, password):
+    """Log in to InfoTrack with the same email and password. Returns "" or what went wrong."""
+    st.session_state.infotrack = None
+    st.session_state.case_info = None
+    try:
+        client_id, client_secret = st.secrets["CLIENT_ID"], st.secrets["CLIENT_SECRET"]
+    except (KeyError, FileNotFoundError):
+        return "InfoTrack is not set up: add CLIENT_ID and CLIENT_SECRET to .streamlit/secrets.toml."
+    try:
+        st.session_state.infotrack = InfoTrackClient.login(email, password, client_id, client_secret)
+    except InfoTrackError as e:
+        return str(e)
+    return ""
+
+
 def sign_in(email, password):
     if not email.strip() or not password:
         st.session_state.message = ("error", "Enter your OneLegal email and password first.")
         return
+    # InfoTrack first: it is quick, and does not open a browser window
+    problem = infotrack_sign_in(email.strip(), password)
+    note = f" {problem} Case search is unavailable." if problem else ""
     progress = st.empty()  # holds the login steps, so they can be cleared when it is over
     try:
         with progress.status("Logging in...", expanded=True) as box:
             session = login_with_browser(email.strip(), password, status=box.write)
             client = OneLegalClient.from_browser_session(session)  # no snapshot_dir: OneLegal's pages are not saved
     except Exception as e:
-        st.session_state.message = ("error", str(e))
+        st.session_state.message = ("error", str(e) + note)
         return
     finally:
         progress.empty()
@@ -105,13 +127,31 @@ def sign_in(email, password):
     try:
         efile = client.check_efile_ca()
     except Exception as e:  # the login worked, so keep it and report the eFile CA problem separately
-        st.session_state.message = ("warning", f"Logged in to OneLegal, but eFile CA could not be checked. {e}")
+        st.session_state.message = ("warning", f"Logged in to OneLegal, but eFile CA could not be checked. {e}{note}")
         return
-    if efile.connected:
-        st.session_state.message = ("success", "Logged in to OneLegal and eFile CA.")
+    if efile.connected and problem:
+        st.session_state.message = ("warning", f"Logged in to OneLegal and eFile CA.{note}")
+    elif efile.connected:
+        st.session_state.message = ("success", "Logged in to OneLegal, eFile CA and InfoTrack.")
     else:
         st.session_state.message = ("warning", f"{efile.detail} Go to {ADD_EFM_URL}, connect your account to eFile CA, "
-                                               "then log in here again.")
+                                               f"then log in here again.{note}")
+
+
+def search_case(case_number):
+    """Look the case up in InfoTrack and keep the result for the sidebar."""
+    if st.session_state.infotrack is None:
+        st.session_state.message = ("error", "Log in first. InfoTrack is not logged in.")
+        return
+    try:
+        with st.spinner("Searching..."):
+            st.session_state.case_info = st.session_state.infotrack.search_case(case_number)
+        st.session_state.message = None
+    except InfoTrackError as e:
+        if isinstance(e, InfoTrackAuthError):
+            st.session_state.infotrack = None
+        st.session_state.case_info = None
+        st.session_state.message = ("error", str(e))
 
 
 def save_upload(folder, key, upload):
@@ -173,6 +213,11 @@ def filer_dialog(job):
 
     chosen = st.multiselect("Who are you filing for?", range(len(parties)), format_func=name,
                             key=f"parties_{job['id']}")
+    true_names = {}
+    for i in chosen:
+        if st.checkbox(f"{parties[i].name} was erroneously sued as this name", key=f"erroneous_{job['id']}_{i}"):
+            true_names[i] = st.text_input(f"True name of the party sued as {parties[i].name}",
+                                          key=f"true_name_{job['id']}_{i}").strip()
     owner = None
     if job["files"]["waiver"]:
         owner = st.selectbox("Whose fee waiver is Fee Waiver 1?", chosen, index=0 if len(chosen) == 1 else None,
@@ -185,6 +230,8 @@ def filer_dialog(job):
             st.error("Choose who you are filing for.")
         elif job["files"]["waiver"] and owner is None:
             st.error("Choose whose fee waiver Fee Waiver 1 is.")
+        elif not all(true_names.values()):
+            st.error("Enter the true name of each party who was erroneously sued.")
         else:
             filing_for = [parties[i] for i in chosen]
             job["context"].data.update({
@@ -193,6 +240,8 @@ def filer_dialog(job):
                 "as_to_parties": job["plaintiffs"], "as_to": job["plaintiffs"][0],
                 "fee_waiver_party": parties[owner] if owner is not None else None,
             })
+            if true_names:
+                job["context"].data["erroneously_sued"] = [(parties[i], n) for i, n in true_names.items()]
             go_to("filing")
     cancel_button()
 
@@ -279,9 +328,9 @@ def review_dialog(job, context, warning, button, next_stage):
 
 # -- the page -----------------------------------------------------------------------------------------
 
-st.set_page_config(page_title="Self-Represented Answer")
+st.set_page_config(page_title="Self-Represented Answer", initial_sidebar_state="expanded")
 for name, default in (("client", None), ("stage", "start"), ("job", None), ("message", None),
-                      ("filing_count", 0), ("upload_round", 0)):
+                      ("filing_count", 0), ("upload_round", 0), ("infotrack", None), ("case_info", None)):
     st.session_state.setdefault(name, default)
 
 if st.session_state.stage == "interrupted":
@@ -297,9 +346,18 @@ with st.form("login"):
     log_in = st.form_submit_button("Log in to OneLegal", disabled=not can_log_in)
 if log_in:
     sign_in(email, password)
-st.caption("Logged in to OneLegal" if st.session_state.client else "Not logged in")
+st.caption(("Logged in to OneLegal" if st.session_state.client else "Not logged in to OneLegal")
+           + (", InfoTrack" if st.session_state.infotrack else ""))
 
 case_number = st.text_input("Case Number", disabled=busy)
+if st.button("Search", disabled=busy):
+    search_case(case_number)
+with st.sidebar:
+    st.header("Case Info")
+    if st.session_state.case_info:
+        st.markdown(case_markdown(st.session_state.case_info))
+    else:
+        st.caption("Enter a case number and press Search.")
 uploads = {key: st.file_uploader(label, type=FILE_TYPES, key=f"{key}_{st.session_state.upload_round}", disabled=busy)
            for key, label in FILE_FIELDS}
 for upload in uploads.values():
