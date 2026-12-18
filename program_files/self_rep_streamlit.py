@@ -3,7 +3,7 @@
 Start it with "Start Self-Rep Answer Web.bat" in the project folder. It only listens on this computer: signing in
 opens a browser window on the machine running it, and filers' details should not travel over the network.
 
-The same sign-in also logs in to InfoTrack, so the Search button can show the case's details in the sidebar
+The same sign-in also logs in to InfoTrack, so the "Add case info to sidebar" button can show the case's details in the sidebar
 (``infotrack_client``). Nothing is uploaded or filed through InfoTrack.
 
 The filing itself is ``onelegal_filing`` / ``onelegal_client``, the same code the desktop page uses. Streamlit reruns
@@ -110,6 +110,8 @@ def sign_in(email, password):
     if not email.strip() or not password:
         st.session_state.message = ("error", "Enter your OneLegal email and password first.")
         return
+    # Each attempt starts from nothing, so a site that fails this time is not shown as logged in from an earlier one
+    st.session_state.client = None
     # InfoTrack first: it is quick, and does not open a browser window
     problem = infotrack_sign_in(email.strip(), password)
     note = f" {problem} Case search is unavailable." if problem else ""
@@ -340,7 +342,7 @@ st.title("Self-Represented Answer")
 with st.form("login"):
     email = st.text_input("OneLegal Email")
     password = st.text_input("Password", type="password")
-    log_in = st.form_submit_button("Log in to OneLegal", disabled=not can_log_in)
+    log_in = st.form_submit_button("Log In", disabled=not can_log_in)
 if log_in:
     sign_in(email, password)
 logged_in = [site for site, client in (("OneLegal", st.session_state.client), ("InfoTrack", st.session_state.infotrack))
@@ -348,17 +350,17 @@ logged_in = [site for site, client in (("OneLegal", st.session_state.client), ("
 st.caption("Logged in to " + " and ".join(logged_in) if logged_in else "Not logged in")
 
 case_number = st.text_input("Case Number", disabled=busy)
-search_col, search_note = st.columns([1, 3], vertical_alignment="center")
-if search_col.button("Search", disabled=busy or st.session_state.infotrack is None):
+search_col, search_note = st.columns([2, 3], vertical_alignment="center")
+if search_col.button("Add case info to sidebar", disabled=busy or st.session_state.infotrack is None):
     search_case(case_number)
 if st.session_state.infotrack is None:
-    search_note.caption("Log in to InfoTrack to search.")
+    search_note.caption("Log in to InfoTrack to use this.")
 with st.sidebar:
     st.header("Case Info")
     if st.session_state.case_info:
         st.markdown(case_markdown(st.session_state.case_info))
     else:
-        st.caption("Enter a case number and press Search.")
+        st.caption("Enter a case number and press Add case info to sidebar.")
 uploads = {key: st.file_uploader(label, type=FILE_TYPES, key=f"{key}_{st.session_state.upload_round}", disabled=busy)
            for key, label in FILE_FIELDS}
 for upload in uploads.values():
