@@ -16,7 +16,9 @@ this whole script on every click, so where the filing has got to is kept in ``st
 Once the court filing is sent, anything that stops the e-service leads to ``eservice_failed``, where it can be tried
 again without filing a second time. "E-serve only" starts at ``preparing_eservice``, for a case filed earlier.
 """
+import json
 import os
+import re
 import shutil
 import tempfile
 
@@ -35,6 +37,8 @@ from infotrack_client import InfoTrackAuthError, InfoTrackClient, InfoTrackError
 from self_rep_filing import FILE_FIELDS, POS_TYPES, already_filed, order_files, proof_of_service_type
 
 FILE_TYPES = ["pdf", "doc", "docx"]
+RECIPIENTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "status_recipients.json")
+EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 
 def end_filing(kind, text):
@@ -168,9 +172,39 @@ def warn_if_not_ocr(upload):
         st.warning(warning)
 
 
-def start_filing(case_number, uploads, pos_type, eservice_only=False):
+def load_status_recipients():
+    """The saved list of people who can receive the status emails: ``[{"name": ..., "email": ...}]``."""
+    try:
+        with open(RECIPIENTS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return [{"name": str(r.get("name", "")), "email": str(r.get("email", ""))} for r in data if isinstance(r, dict)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def save_status_recipients(rows):
+    """Save the edited list, dropping blank rows. Returns "" or what is wrong with it (nothing is saved then)."""
+    cleaned = []
+    for row in rows:
+        name, email = str(row.get("name") or "").strip(), str(row.get("email") or "").strip()
+        if not name and not email:
+            continue
+        if not name or not EMAIL_PATTERN.fullmatch(email):
+            return f"Each row needs a name and a valid email address (check \"{name or email}\")."
+        cleaned.append({"name": name, "email": email})
+    with open(RECIPIENTS_FILE, "w", encoding="utf-8") as f:
+        json.dump(cleaned, f, indent=2)
+    return ""
+
+
+def recipient_label(recipient):
+    return f'{recipient["name"]} "{recipient["email"]}"'
+
+
+def start_filing(case_number, uploads, pos_type, eservice_only=False, notify_email=""):
     """Check the form, save the uploaded files where the upload code can read them, and begin: the court filing, or
-    with ``eservice_only`` just the e-service."""
+    with ``eservice_only`` just the e-service. ``notify_email`` receives the status emails instead of the logged-in
+    user ("" keeps the logged-in user)."""
     if st.session_state.client is None:
         st.session_state.message = ("error", "Log in to OneLegal first.")
     elif not case_number.strip():
@@ -189,6 +223,7 @@ def start_filing(case_number, uploads, pos_type, eservice_only=False):
         else:
             context = FilingContext(st.session_state.client, case_number.strip())
             context.data.update({"attorney": SELF_REPRESENTED})
+        context.data["notify_email"] = notify_email
         st.session_state.filing_count += 1
         st.session_state.job = {"id": st.session_state.filing_count, "context": context, "files": order_files(files, pos_type),
                                 "folder": folder, "eservice_only": eservice_only, "court_filed": eservice_only}
@@ -329,7 +364,8 @@ def review_dialog(job, context, warning, button, next_stage):
 
 st.set_page_config(page_title="Self-Represented Answer", initial_sidebar_state="expanded")
 for name, default in (("client", None), ("stage", "start"), ("job", None), ("message", None),
-                      ("filing_count", 0), ("upload_round", 0), ("infotrack", None), ("case_info", None)):
+                      ("filing_count", 0), ("upload_round", 0), ("infotrack", None), ("case_info", None),
+                      ("recipients_round", 0)):
     st.session_state.setdefault(name, default)
 
 if st.session_state.stage == "interrupted":
@@ -375,12 +411,29 @@ if pos is not None:
         picked = st.radio("What should the Proof of Service be filed as?", names, index=None, key=f"pos_type_{pos.name}",
                           disabled=busy)
         pos_type = POS_TYPES[names.index(picked)] if picked else None
+recipients = load_status_recipients()
+chosen_recipient = st.selectbox("Send status emails to", recipients, index=None, format_func=recipient_label,
+                                placeholder="Logged-in user (default)", disabled=busy,
+                                help="For the filing and the e-service. Leave empty to use the logged-in user's email.")
+with st.expander("Edit status email list", expanded=False):
+    edited = st.data_editor(recipients or [{"name": "", "email": ""}], num_rows="dynamic", hide_index=True,
+                            use_container_width=True, disabled=busy, key=f"recipients_editor_{st.session_state.recipients_round}",
+                            column_config={"name": st.column_config.TextColumn("Name"),
+                                           "email": st.column_config.TextColumn("Email")})
+    if st.button("Save list", disabled=busy):
+        problem = save_status_recipients(edited.to_dict("records") if hasattr(edited, "to_dict") else edited)
+        if problem:
+            st.error(problem)
+        else:
+            st.session_state.recipients_round += 1  # reloads the editor from the saved file
+            st.rerun()
+notify_email = chosen_recipient["email"] if chosen_recipient else ""
 find_case = st.button("File docs", type="primary", disabled=busy)
 eserve_only = st.button("E-serve only", disabled=busy)
 st.caption("E-serve only is for a case already filed with the court. It files nothing, and sends the Answer, Demand for "
            "Jury Trial and Proof of Service uploaded above.")
 if find_case or eserve_only:
-    start_filing(case_number, uploads, pos_type, eservice_only=eserve_only)
+    start_filing(case_number, uploads, pos_type, eservice_only=eserve_only, notify_email=notify_email)
     if st.session_state.stage != "start":
         st.rerun()  # redraw with everything above locked while the filing runs
 

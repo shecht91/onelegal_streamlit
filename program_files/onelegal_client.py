@@ -1452,6 +1452,8 @@ class OrderInfoStep(FormStep):
             values["NewLocation"] = "false"  # the page's script rewrites it in lower case
         email = str(_pick(me.raw, "EmailAddress") or "").strip() if me is not None else ""
         email = email or self.page_recipient_email(ctx.page.html)
+        # A chosen status-email recipient replaces the logged-in user's address; none chosen keeps it
+        email = str(ctx.data.get("notify_email") or "").strip() or email
         if email and "EmailNotificationsList.IsAttorneyInitialized" in fields:
             values.update({"EmailNotificationsList.IsAttorneyInitialized": "true",
                            "email-notifications-add-firm-contacts-multiselect": email,

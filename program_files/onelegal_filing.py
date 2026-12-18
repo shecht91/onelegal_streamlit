@@ -179,7 +179,7 @@ def prepare_eservice(court, client, files, report):
     filing's context, or one made for a case filed earlier. Returns ``(the new context, what its eService page offers)``."""
     context = FilingContext(client, court.case_number)
     for key in ("attorney", "filer_attorney", "self_rep_contact", "filing_parties", "as_to_parties", "as_to",
-                "manual_attorney_details", "default_location_id"):
+                "manual_attorney_details", "default_location_id", "notify_email"):
         context.data[key] = court.data.get(key)
     context.data["filing_party"] = (context.data["filing_parties"] or [None])[0]
     report("Starting the e-service order...")
