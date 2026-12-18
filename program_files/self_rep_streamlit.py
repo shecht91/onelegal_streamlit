@@ -16,9 +16,7 @@ this whole script on every click, so where the filing has got to is kept in ``st
 Once the court filing is sent, anything that stops the e-service leads to ``eservice_failed``, where it can be tried
 again without filing a second time. "E-serve only" starts at ``preparing_eservice``, for a case filed earlier.
 """
-import json
 import os
-import re
 import shutil
 import tempfile
 
@@ -37,8 +35,6 @@ from infotrack_client import InfoTrackAuthError, InfoTrackClient, InfoTrackError
 from self_rep_filing import FILE_FIELDS, POS_TYPES, already_filed, order_files, proof_of_service_type
 
 FILE_TYPES = ["pdf", "doc", "docx"]
-RECIPIENTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "status_recipients.json")
-EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 
 def end_filing(kind, text):
@@ -116,6 +112,7 @@ def sign_in(email, password):
         return
     # Each attempt starts from nothing, so a site that fails this time is not shown as logged in from an earlier one
     st.session_state.client = None
+    st.session_state.contacts, st.session_state.contacts_error = None, ""
     # InfoTrack first: it is quick, and does not open a browser window
     problem = infotrack_sign_in(email.strip(), password)
     note = f" {problem} Case search is unavailable." if problem else ""
@@ -172,29 +169,20 @@ def warn_if_not_ocr(upload):
         st.warning(warning)
 
 
-def load_status_recipients():
-    """The saved list of people who can receive the status emails: ``[{"name": ..., "email": ...}]``."""
-    try:
-        with open(RECIPIENTS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        return [{"name": str(r.get("name", "")), "email": str(r.get("email", ""))} for r in data if isinstance(r, dict)]
-    except (OSError, ValueError, TypeError):
+def load_firm_contacts():
+    """OneLegal's firm contacts (what its Email Notifications box offers), loaded once per login. Returns [] when they
+    cannot be read: the filing then keeps the logged-in user's email."""
+    if st.session_state.client is None:
         return []
-
-
-def save_status_recipients(rows):
-    """Save the edited list, dropping blank rows. Returns "" or what is wrong with it (nothing is saved then)."""
-    cleaned = []
-    for row in rows:
-        name, email = str(row.get("name") or "").strip(), str(row.get("email") or "").strip()
-        if not name and not email:
-            continue
-        if not name or not EMAIL_PATTERN.fullmatch(email):
-            return f"Each row needs a name and a valid email address (check \"{name or email}\")."
-        cleaned.append({"name": name, "email": email})
-    with open(RECIPIENTS_FILE, "w", encoding="utf-8") as f:
-        json.dump(cleaned, f, indent=2)
-    return ""
+    if st.session_state.contacts is None:
+        try:
+            st.session_state.contacts = st.session_state.client.get_firm_contacts()
+        except Exception as e:  # not worth stopping the page for
+            if isinstance(e, OneLegalAuthError):
+                st.session_state.client = None
+            st.session_state.contacts = []
+            st.session_state.contacts_error = f"Could not load OneLegal's firm contacts: {e}"
+    return st.session_state.contacts
 
 
 def recipient_label(recipient):
@@ -365,7 +353,7 @@ def review_dialog(job, context, warning, button, next_stage):
 st.set_page_config(page_title="Self-Represented Answer", initial_sidebar_state="expanded")
 for name, default in (("client", None), ("stage", "start"), ("job", None), ("message", None),
                       ("filing_count", 0), ("upload_round", 0), ("infotrack", None), ("case_info", None),
-                      ("recipients_round", 0)):
+                      ("contacts", None), ("contacts_error", "")):
     st.session_state.setdefault(name, default)
 
 if st.session_state.stage == "interrupted":
@@ -411,22 +399,13 @@ if pos is not None:
         picked = st.radio("What should the Proof of Service be filed as?", names, index=None, key=f"pos_type_{pos.name}",
                           disabled=busy)
         pos_type = POS_TYPES[names.index(picked)] if picked else None
-recipients = load_status_recipients()
-chosen_recipient = st.selectbox("Send status emails to", recipients, index=None, format_func=recipient_label,
-                                placeholder="Logged-in user (default)", disabled=busy,
+contacts = load_firm_contacts()
+chosen_recipient = st.selectbox("Send status emails to", contacts, index=None, format_func=recipient_label,
+                                placeholder="Type to search firm contacts (default: logged-in user)",
+                                disabled=busy or not contacts,
                                 help="For the filing and the e-service. Leave empty to use the logged-in user's email.")
-with st.expander("Edit status email list", expanded=False):
-    edited = st.data_editor(recipients or [{"name": "", "email": ""}], num_rows="dynamic", hide_index=True,
-                            use_container_width=True, disabled=busy, key=f"recipients_editor_{st.session_state.recipients_round}",
-                            column_config={"name": st.column_config.TextColumn("Name"),
-                                           "email": st.column_config.TextColumn("Email")})
-    if st.button("Save list", disabled=busy):
-        problem = save_status_recipients(edited.to_dict("records") if hasattr(edited, "to_dict") else edited)
-        if problem:
-            st.error(problem)
-        else:
-            st.session_state.recipients_round += 1  # reloads the editor from the saved file
-            st.rerun()
+if st.session_state.contacts_error:
+    st.caption(st.session_state.contacts_error + " The logged-in user's email will be used.")
 notify_email = chosen_recipient["email"] if chosen_recipient else ""
 find_case = st.button("File docs", type="primary", disabled=busy)
 eserve_only = st.button("E-serve only", disabled=busy)

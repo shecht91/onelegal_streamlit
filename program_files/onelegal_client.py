@@ -73,8 +73,10 @@ SAVE_FILE_URL = f"https://{PLATFORM_HOST}/JtiOrderDocuments/SaveFile"
 SAS_TOKEN_URL = "https://olapi.onelegal.com/api/SasToken"  # hands out a one-file Azure upload address
 FILING_ATTORNEYS_URL = f"https://{PLATFORM_HOST}/JtiFilingAttorney/GetAttorneys"  # feeds the Order Info page's attorney dropdown
 
+FIRM_CONTACTS_URL = f"https://{PLATFORM_HOST}/Autocomplete/ServerFiltering_GetOldbContacts"  # the Email Notifications box
+
 # The Order Info page's "Firm Location" dropdown
-FIRM_LOCATIONS_URL = f"https://{PLATFORM_HOST}/Profile/GetCustomerLocationsWithAddress"
+FIRM_LOCATIONS_URL =f"https://{PLATFORM_HOST}/Profile/GetCustomerLocationsWithAddress"
 
 REQUEST_TIMEOUT = 30  # seconds, for every OneLegal HTTP call (same as InfoTrack)
 LOGIN_TIMEOUT = 180   # seconds to finish the browser login (OneLegal can be slow)
@@ -1021,6 +1023,18 @@ class OneLegalClient:
             attorneys.append(FilingAttorney(str(contact_id), str(_pick(record, "FullName") or ""),
                                             str(_pick(record, "BarNumber") or ""), _pick(record, "LocationId"), record))
         return attorneys
+
+    def get_firm_contacts(self, text=""):
+        """The firm contacts OneLegal's "Email Notifications" box offers, as ``[{"name": "Last, First", "email": ...}]``.
+        ``text`` filters them the way the box does as you type; blank lists everyone."""
+        response = self._get(FIRM_CONTACTS_URL, params={"text": text},
+                             headers={"Accept": "*/*", "X-Requested-With": "XMLHttpRequest"})
+        contacts = []
+        for record in self._records(self._read_json(response, "firm contact list")):
+            name, email = str(_pick(record, "Name") or "").strip(), str(_pick(record, "EmailAddress") or "").strip()
+            if email:
+                contacts.append({"name": name or email, "email": email})
+        return contacts
 
     def get_firm_location_ids(self):
         """The ids of the firm's offices, from the Order Info page's "Firm Location" dropdown ([] when it cannot be
