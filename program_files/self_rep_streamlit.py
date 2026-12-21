@@ -127,12 +127,16 @@ def sign_in(email, password):
     finally:
         progress.empty()
     st.session_state.client = client
+    try:  # asks for an address and uploads nothing
+        client.upload_address("00000000-0000-0000-0000-000000000000.pdf")
+    except Exception as e:
+        note += f" Document uploads may not work, so check this before preparing a filing. {e}"
     try:
         efile = client.check_efile_ca()
     except Exception as e:  # the login worked, so keep it and report the eFile CA problem separately
         st.session_state.message = ("warning", f"Logged in to OneLegal, but eFile CA could not be checked. {e}{note}")
         return
-    if efile.connected and problem:
+    if efile.connected and note:
         st.session_state.message = ("warning", f"Logged in to OneLegal and eFile CA.{note}")
     elif efile.connected:
         st.session_state.message = ("success", "Logged in to OneLegal, eFile CA and InfoTrack.")
@@ -178,9 +182,7 @@ def load_firm_contacts():
         try:
             st.session_state.contacts = st.session_state.client.get_firm_contacts()
         except Exception as e:  # not worth stopping the page for
-            if isinstance(e, OneLegalAuthError):
-                st.session_state.client = None
-            st.session_state.contacts = []
+            st.session_state.contacts = []  # never log the user out over this optional list
             st.session_state.contacts_error = f"Could not load OneLegal's firm contacts: {e}"
     return st.session_state.contacts
 

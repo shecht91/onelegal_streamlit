@@ -70,7 +70,7 @@ REVIEW_SUBMIT_URL = f"https://{PLATFORM_HOST}/JtiOrderReview/Submit"
 FEES_TYPES_URL = f"https://{PLATFORM_HOST}/DocumentMetaData/GetFeesTypes"
 FEES_TYPE_DETAILS_URL = f"https://{PLATFORM_HOST}/DocumentMetaData/GetFeesTypeDetails"
 SAVE_FILE_URL = f"https://{PLATFORM_HOST}/JtiOrderDocuments/SaveFile"
-SAS_TOKEN_URL = "https://olapi.onelegal.com/api/SasToken"  # hands out a one-file Azure upload address
+SAS_TOKEN_URL = f"https://{PLATFORM_HOST}/SasToken/Get"  # hands out a one-file Azure upload address
 FILING_ATTORNEYS_URL = f"https://{PLATFORM_HOST}/JtiFilingAttorney/GetAttorneys"  # feeds the Order Info page's attorney dropdown
 
 FIRM_CONTACTS_URL = f"https://{PLATFORM_HOST}/Autocomplete/ServerFiltering_GetOldbContacts"  # the Email Notifications box
@@ -1174,23 +1174,29 @@ class OneLegalClient:
         if not os.path.isfile(path):
             raise OneLegalError(f"The file to upload was not found: {path}")
         extension = os.path.splitext(path)[1].lstrip(".").lower() or "part"
-        # No OneLegal cookies on these two calls: the page's own script calls them without credentials.
-        token = requests.get(SAS_TOKEN_URL, params={"filename": f"{document_id}.{extension}"},
-                             headers={"User-Agent": self.session.headers.get("User-Agent", "Mozilla/5.0")},
-                             timeout=REQUEST_TIMEOUT)
-        try:
-            upload_url = token.json()
-        except ValueError:
-            upload_url = None
-        if token.status_code != 200 or not isinstance(upload_url, str) or not upload_url.startswith("http"):
-            raise OneLegalError(f"OneLegal would not give an upload address (HTTP {token.status_code}).")
-        put = storage_put or requests.put
+        upload_url = self.upload_address(f"{document_id}.{extension}")
+        put = storage_put or requests.put  # not the session: OneLegal's cookies must not go to Azure
         with open(path, "rb") as f:
             stored = put(upload_url, data=f, timeout=max(REQUEST_TIMEOUT, 300),
                          headers={"x-ms-blob-type": "BlockBlob", "x-ms-date": formatdate(usegmt=True),
                                   "Content-Type": mimetypes.guess_type(path)[0] or "application/octet-stream"})
         if stored.status_code not in (200, 201):
             raise OneLegalError(f"The file could not be uploaded (HTTP {stored.status_code}).")
+
+    def upload_address(self, filename):
+        """OneLegal's one-file Azure upload address for ``filename``. Also called at login, to find out early
+        whether OneLegal has changed how uploads start. Raises ``OneLegalError`` if it gives none."""
+        # The address comes from OneLegal itself, so this call needs the login.
+        token = self._get(SAS_TOKEN_URL, params={"filename": filename}, headers={"Referer": DOCUMENTS_URL})
+        if self._went_to_login(token):
+            raise OneLegalAuthError("OneLegal asked for a login. Log in to OneLegal again, then retry.")
+        try:
+            upload_url = token.json()
+        except ValueError:
+            upload_url = None
+        if token.status_code != 200 or not isinstance(upload_url, str) or not upload_url.startswith("http"):
+            raise OneLegalError(f"OneLegal would not give an upload address (HTTP {token.status_code}).")
+        return upload_url
 
     def get_fees_types(self):
         """The exemption reasons on the Edit Party form's drop-down, as ``[(text, value)]``."""
