@@ -55,7 +55,7 @@ START_FILING_ORDER_URL = f"https://{PLATFORM_HOST}/MatterSubsequentFiling/StartF
 START_ESERVICE_ORDER_URL = f"https://{PLATFORM_HOST}/MatterSubsequentFiling/StartEServiceOrder"
 DOCUMENT_TYPES_URL = f"https://{PLATFORM_HOST}/JtiOrderDocumentAdd/GetDocumentTypes"
 DOCUMENT_DETAILS_URL = f"https://{PLATFORM_HOST}/JtiOrderDocumentAdd/GetDocumentDetails"
-PARTICIPANTS_URL = f"https://{PLATFORM_HOST}/DocumentMetaData/GetParticipants"
+PARTICIPANTS_URL = f"https://{PLATFORM_HOST}/DocumentMetaData/GetParticipantsPagination"
 DOCUMENTS_URL = f"https://{PLATFORM_HOST}/JtiOrderDocuments"
 FILER_INFO_URL = f"https://{PLATFORM_HOST}/JtiOrderFilerInfo"
 PARTY_EDIT_URL = f"https://{PLATFORM_HOST}/JtiOrderFilerInfo/AdditionalInfoTagsInit"
@@ -538,6 +538,13 @@ def find_grid_labelled(html, label):
         if heading and heading.group(1).lower() == label.lower():
             return block.group(1).lower()
     return ""
+
+
+def find_self_represented_field(html):
+    """The field name of the "Are you Self Represented?" check box, or "" when the form has none. Found by its id:
+    fields are named by position, and a form can have other check boxes (POS030's are about service)."""
+    box = BeautifulSoup(html or "", "html.parser").find("input", id="IS_SELF_REP")
+    return box.get("name", "") if box else ""
 
 
 def single_choice_field(html, identification_id):
@@ -1097,8 +1104,17 @@ class OneLegalClient:
         An answer of ``{}`` or ``[]`` means OneLegal found none for this ``identification_id``."""
         data = {"sort": "", "group": "", "filter": "", "complaintDocketId": str(complaint_id),
                 "metaDataFilter": metadata_filter, "identificationId": identification_id}
-        response = self._post(PARTICIPANTS_URL, data=data, headers={"X-Requested-With": "XMLHttpRequest"})
-        records = self._records(self._read_json(response, "participants"))
+        records, page = [], 1
+        while True:  # OneLegal hands the list out a page at a time, with the full count in "Total"
+            response = self._post(PARTICIPANTS_URL, data={**data, "page": str(page), "pageSize": "10"},
+                                  headers={"X-Requested-With": "XMLHttpRequest"})
+            answer = self._read_json(response, "participants")
+            batch = self._records(answer)
+            records += batch
+            total = _pick(answer, "Total") if isinstance(answer, dict) else None
+            if not batch or len(records) >= int(total or 0):
+                break
+            page += 1
         participants = []
         for record in records:
             if _pick(record, "IsAttorney") is True:
@@ -1656,8 +1672,9 @@ class AddDocumentStep(WorkflowStep):
         has_parties = self.require_party_fields or FILED_BY_FILTER in requests_found
         # An additional document's form may ask only "Filed By", with no "As To" list
         as_to_grid, as_to_filter = requests_found.get(PLAINTIFF_FILTER), PLAINTIFF_FILTER
-        if not as_to_grid:  # a Proof of Service lists every party under "As To"
-            as_to_grid, as_to_filter = find_grid_labelled(view.html, "As To"), FILED_BY_FILTER
+        if not as_to_grid:  # a Proof of Service lists every party, under "As To" or (POS030) "Party Served"
+            as_to_grid = find_grid_labelled(view.html, "As To") or find_grid_labelled(view.html, "Party Served")
+            as_to_filter = FILED_BY_FILTER
         has_as_to = self.require_party_fields or bool(as_to_grid)
         if has_parties:
             missing = [label for key, label in party_keys if (key != "as_to" or has_as_to) and not data.get(key)]
@@ -1681,7 +1698,7 @@ class AddDocumentStep(WorkflowStep):
                 attorney_field = value_field_for_grid(view, attorney_id, "filing attorney")
             else:
                 new_attorney = self.find_in_directory(ctx.client, attorney, bar)
-        self_represented_fields = [n for n in names if n.endswith(".BoolValue")]
+        self_represented_field = find_self_represented_field(view.html)
         if attorney is not None and not attorney.self_represented and attorney_party is None and new_attorney is None:
             new_attorney = self.manual_attorney(attorney, data.get("manual_attorney_details"))
         new_attorney_values = self.new_attorney_values(names, new_attorney) if new_attorney else {}
@@ -1708,11 +1725,11 @@ class AddDocumentStep(WorkflowStep):
             values[attorney_field] = ctx.client.select_party(attorney_party, single=True)
         values.update(new_attorney_values)
         # Some documents' forms ask only "Filed By": no self-represented box or contact fields, so none are sent
-        asks_contact = bool(self_represented_fields) or any(".ContactValue." in n for n in names)
+        asks_contact = bool(self_represented_field) or any(".ContactValue." in n for n in names)
         if attorney is not None and attorney.self_represented and asks_contact:
             values.update(self_represented_contact_values(names, data.get("self_rep_contact")))
-        if has_parties and len(self_represented_fields) == 1:  # the "Are you Self Represented?" check box
-            values[self_represented_fields[0]] = "true" if attorney is not None and attorney.self_represented else "false"
+        if has_parties and self_represented_field:
+            values[self_represented_field] = "true" if attorney is not None and attorney.self_represented else "false"
         if attorney is not None and attorney.self_represented:
             values = {name: value for name, value in values.items() if not name.endswith(BLANK_ATTORNEY_SUFFIXES)}
         for name in ("IsEword", "DocxRequired"):  # the page's script rewrites these in lower case
